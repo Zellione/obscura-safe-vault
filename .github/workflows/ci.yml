@@ -703,18 +703,17 @@ jobs:
       # changes between major versions — an unpinned formatter silently redefines
       # what "correctly formatted" means, and the check would start flagging code
       # that was clean yesterday. clang-format-18 is the versioned package; the
-      # git-clang-format wrapper is a version-agnostic differ, so it is pointed at
-      # the pinned binary via --binary rather than being pinned itself.
+      # git-clang-format wrapper must match it: newer wrappers pass flags such as
+      # --list-ignored that older formatters do not understand.
       - name: Install clang-format ${{ env.CLANG_FORMAT_MAJOR }} (pinned)
         run: |
           sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure* 2>/dev/null || true
           printf 'Acquire::Retries "3";\nAcquire::http::Timeout "30";\nAcquire::https::Timeout "30";\n' \
             | sudo tee /etc/apt/apt.conf.d/99-osv-ci-timeout >/dev/null
           sudo apt-get update -qq
-          # clang-format-N provides the pinned binary; clang-format provides the
-          # git-clang-format wrapper script (never invoked as a formatter itself).
+          # The versioned package includes both the formatter and matching wrapper.
           sudo apt-get install -y --no-install-recommends \
-            "clang-format-${CLANG_FORMAT_MAJOR}" clang-format
+            "clang-format-${CLANG_FORMAT_MAJOR}"
           # Assert the pin held. Drift must fail loudly here, not silently change
           # the diff three months from now.
           got="$(clang-format-${CLANG_FORMAT_MAJOR} --version)"
@@ -749,7 +748,7 @@ jobs:
           # Formatting differences stay advisory (this repo formats new/changed
           # code only); anything else is a real failure and is surfaced.
           set +e
-          diff_out=$(git clang-format --binary "clang-format-${CLANG_FORMAT_MAJOR}" \
+          diff_out=$("git-clang-format-${CLANG_FORMAT_MAJOR}" --binary "clang-format-${CLANG_FORMAT_MAJOR}" \
                        --diff "$BASE" -- src/ tests/ 2>&1)
           rc=$?
           set -e

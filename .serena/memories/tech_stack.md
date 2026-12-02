@@ -211,3 +211,7 @@ submodule. Premake builds the static 8-bit UTF-8 interpreter using pcre2-shim
 headers/tables; JIT disabled. Regex allocation callbacks lock/wipe and enforce
 8 MiB budget, with pattern/depth/match/callout limits. BSD-3-Clause license is
 included in packaged releases and raw CI artifacts. See docs/VENDORED_DEPS.md.
+
+CI pins both clang-format and git-clang-format to major 18; newer wrappers pass
+unsupported --list-ignored flags to the older binary. Use the versioned wrapper
+from the clang-format-18 package, not the distribution default wrapper.

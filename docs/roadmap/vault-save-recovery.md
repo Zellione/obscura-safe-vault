@@ -46,3 +46,7 @@ subsequent edits, and cover a failed COMMIT followed by explicit retry.
 The recovery action uses the asynchronous save worker from Phase 122. Diagnostic
 reads use a separate short-lived mutex so they never wait for database I/O. Failed
 save-worker launches can also be retried after resource pressure clears.
+
+CI follow-up: pin the git-clang-format wrapper to the formatter major as well.
+The runner default wrapper started passing --list-ignored to clang-format-18, which
+rejects that flag and failed the lint job before examining code.
