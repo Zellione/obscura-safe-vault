@@ -277,6 +277,10 @@ TEST(directory_commit_failure_can_retry_pending_import_and_tags)
         CHECK(lane.failed());
         REQUIRE(lane.retry_snapshot());
         CHECK(!lane.failed());
+        // Current tag APIs restore their live values on failure. Reapply the
+        // rejected edit after recovery rather than silently resurrecting it.
+        CHECK(v.resolve_node("pending.jpg")->tags.empty());
+        REQUIRE(v.add_tag("pending.jpg", "pending-tag") == vault::VaultResult::Ok);
         lane.stop();
     }
     vault::Vault reopened;
@@ -289,5 +293,30 @@ TEST(directory_commit_failure_can_retry_pending_import_and_tags)
     CHECK(std::ranges::equal(recovered.as_span(), fake_jpeg(42)));
     CHECK_EQ(reopened.search("pending-tag", vault::SearchScope::Images).size(), size_t{1});
     reopened.lock();
+    cleanup_dir(dir);
+}
+
+TEST(directory_delete_empty_subtree_recovers_and_allows_later_edits)
+{
+    const auto dir = fresh_dir("delete_empty_subtree");
+    const auto path = dir / "vault.osv";
+    vault::Vault v;
+    REQUIRE(vaulttest::make_directory_vault(v, path));
+    REQUIRE(v.create_gallery("failed-import") == vault::VaultResult::Ok);
+    REQUIRE(v.create_gallery("failed-import/empty-child") == vault::VaultResult::Ok);
+    vault::CommitLane lane;
+    lane.start(v);
+    v.set_commit_router(&lane);
+    vault::v3::inject_metadata_failure_for_test(SQLITE_FULL, 1, true);
+    CHECK(v.remove_gallery("failed-import") == vault::VaultResult::IoError);
+    REQUIRE(lane.failed());
+    REQUIRE(lane.retry_snapshot());
+    REQUIRE(v.add_tag("", "after-delete") == vault::VaultResult::Ok);
+    lane.stop();
+    v.lock();
+    REQUIRE(ziptest::open_vault(path, v));
+    CHECK(v.list("").empty());
+    CHECK_EQ(v.resolve_node("")->tags.size(), size_t{1});
+    v.lock();
     cleanup_dir(dir);
 }

@@ -217,10 +217,11 @@ void ImportStatusScreen::render(gfx::Renderer& r)
     if (queue_.lane_failed()) {
         const SDL_FRect banner{0, 110, W, BANNER_H};
         r.draw_rect(banner, DANGER);  // full-width error banner
-        const std::string error_msg =
-            "Changes not saved: " + queue_.save_error() +
-            (queue_.can_retry_save() ? " — [R] Retry save; keep vault open"
-                                     : " — recovery unavailable; keep originals");
+        const std::string hint =
+            queue_.saving() ? " — retrying save"
+                            : (queue_.can_retry_save() ? " — [R] Retry save; keep vault open"
+                                                       : " — recovery unavailable; keep originals");
+        const std::string error_msg = "Changes not saved: " + queue_.save_error() + hint;
         r.draw_text(font_, OX, 110 + (BANNER_H - ph) * 0.5f,
                    fit_text(font_, error_msg, W - 2 * OX), TEXT);
         list_top = 110 + BANNER_H;

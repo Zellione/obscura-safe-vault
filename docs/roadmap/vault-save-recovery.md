@@ -14,8 +14,8 @@ errors are not automatically retried. Corruption/version errors and failed rollb
 prevent further attempts on that database session.
 
 For a recoverable failure, keep the vault open, address the reported cause, then open
-Imports (Shift+I) and press R to retry saving the live snapshot. This also saves pending
-tag edits. Successfully saved changes clear the error and resume pending import work.
+Imports (Shift+I) and press R to retry saving the live snapshot. This saves pending live metadata. Tag APIs that roll back a failed edit require
+reapplying that edit after recovery. Successfully saved changes clear the error and resume pending import work.
 The queue pauses attachment and the start of further tasks after observing a failure;
 an already-running worker may finish staging its task. Pending objects and records
 remain in memory/session storage for recovery. No plaintext recovery file is created.
@@ -30,3 +30,19 @@ Regression coverage exercises exhausted/recovered busy retries, full-disk failur
 before COMMIT with rollback, constraint diagnostics, fatal corruption, pending image
 and tag persistence after manual retry, and paused import queue recovery followed by
 cold reopen. Debug, Release, ASAN and no-AV checks plus PR CI are delivery gates.
+
+## Empty subtree deletion failure (SQLite 1811)
+
+Deleting a gallery containing an empty subgallery could fail with
+SQLITE_CONSTRAINT_TRIGGER (1811), because nodes.parent_id uses ON DELETE RESTRICT.
+The unordered bulk DELETE could visit the parent before its obsolete child; marking
+that foreign key deferred does not defer RESTRICT. Subsequent metadata saves retried
+the same live deletion and failed again. Delete obsolete leaf nodes in batches inside
+the existing transaction, retaining all foreign-key checks. If no progress is possible
+and obsolete nodes remain, roll back rather than silently retaining stale metadata.
+Tests reproduce the parent/empty-child failure, verify cold-reopen persistence of
+subsequent edits, and cover a failed COMMIT followed by explicit retry.
+
+The recovery action uses the asynchronous save worker from Phase 122. Diagnostic
+reads use a separate short-lived mutex so they never wait for database I/O. Failed
+save-worker launches can also be retried after resource pressure clears.

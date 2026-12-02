@@ -121,6 +121,7 @@ public:
 
 private:
     friend class ::media::VideoSource;
+    void record_commit_diagnostic(CommitDiagnostic diagnostic) noexcept;
     [[nodiscard]] bool materialize() noexcept;
     void rebuild_object_index();
     [[nodiscard]] bool build_children(IndexNode& parent, const Id& parent_id, unsigned depth,
@@ -143,6 +144,7 @@ private:
     bool unlocked_ = false;
     VerificationReport quick_open_report_;
     CommitDiagnostic commit_diagnostic_;
+    mutable std::mutex diagnostic_mutex_;  // Never block UI diagnostics on database I/O.
     mutable std::mutex state_mutex_;
 };
 

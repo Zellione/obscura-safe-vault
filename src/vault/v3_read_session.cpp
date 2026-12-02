@@ -228,19 +228,20 @@ bool ReadSession::build_children(IndexNode& parent, const Id& parent_id, unsigne
 
 bool ReadSession::materialize() noexcept
 {
+    using enum DbStatus;
     const Id root_id = database_root_node_id(*database_);
     auto root_record = database_->find_node(root_id);
-    if (root_record.status != DbStatus::Ok || !root_record.value.has_value() ||
+    if (root_record.status != Ok || !root_record.value.has_value() ||
         root_record.value->type != NodeType::Gallery || root_record.value->parent_id.has_value())
         return false;
     root_ = node_from_record(*root_record.value);
     root_.name = "";
     auto root_tags = database_->node_tags(root_id);
-    if (root_tags.status != DbStatus::Ok) return false;
+    if (root_tags.status != Ok) return false;
     root_.tags = std::move(root_tags.value);
     if (size_t count = 1; !build_children(root_, root_id, 0, count)) return false;
     auto refs = database_->object_references();
-    if (refs.status != DbStatus::Ok) return false;
+    if (refs.status != Ok) return false;
     if (refs.value.size() > 3'000'000) return false;
     for (const auto& object : refs.value) {
         if (object.frame_count == 0 || object.frame_count > OBJECT_MAX_FRAMES ||
@@ -250,8 +251,9 @@ bool ReadSession::materialize() noexcept
     objects_ = std::move(refs.value);
     rebuild_object_index();
     if (!load_settings(*database_, settings_)) return false;
+    if (database_->read_bundles(root_, settings_) != Ok) return false;
     auto searches = database_->saved_searches();
-    if (searches.status != DbStatus::Ok) return false;
+    if (searches.status != Ok) return false;
     for (auto& source : searches.value)
         saved_searches_.emplace_back(std::move(source.display_name), std::move(source.query));
     return true;
@@ -508,8 +510,14 @@ DbStatus ReadSession::commit_conversion_batch(std::span<const ConversionEntry> e
 
 CommitDiagnostic ReadSession::commit_diagnostic() const noexcept
 {
-    const std::lock_guard lock(state_mutex_);
+    const std::lock_guard lock(diagnostic_mutex_);
     return commit_diagnostic_;
+}
+
+void ReadSession::record_commit_diagnostic(CommitDiagnostic diagnostic) noexcept
+{
+    const std::lock_guard lock(diagnostic_mutex_);
+    commit_diagnostic_ = diagnostic;
 }
 
 ReadStatus ReadSession::commit_metadata(const IndexNode& root, const VaultSettings& settings,
@@ -517,13 +525,13 @@ ReadStatus ReadSession::commit_metadata(const IndexNode& root, const VaultSettin
 {
     const std::lock_guard lock(state_mutex_);
     if (!unlocked_ || !database_ || !session_lock_) {
-        commit_diagnostic_ = {DbStatus::IoError, "writer session", 0, 0, 1, false};
+        record_commit_diagnostic({DbStatus::IoError, "writer session", 0, 0, 1, false});
         return ReadStatus::IoError;
     }
     if (commit_diagnostic_.status != DbStatus::Ok && !commit_diagnostic_.retry_safe)
         return map_db(commit_diagnostic_.status);
     const auto status = database_->sync_metadata(root, settings, searches, staged_objects_);
-    commit_diagnostic_ = database_->commit_diagnostic();
+    record_commit_diagnostic(database_->commit_diagnostic());
     if (status != DbStatus::Ok) {
         platform::log_error("Vault",
                             "metadata save failed: " + commit_error_message(commit_diagnostic_));
@@ -534,7 +542,7 @@ ReadStatus ReadSession::commit_metadata(const IndexNode& root, const VaultSettin
     saved_searches_.assign(searches.begin(), searches.end());
     auto refs = database_->object_references();
     if (refs.status != DbStatus::Ok) {
-        commit_diagnostic_ = {refs.status, "refresh committed objects", 0, 0, 1, false};
+        record_commit_diagnostic({refs.status, "refresh committed objects", 0, 0, 1, false});
         platform::log_error("Vault",
                             "metadata refresh failed: " + commit_error_message(commit_diagnostic_));
         return map_db(refs.status);
@@ -627,7 +635,7 @@ void ReadSession::lock() noexcept
     database_.reset();
     objects_.clear();
     object_index_.clear();
-    commit_diagnostic_ = {};
+    record_commit_diagnostic({});
     staged_objects_.clear();
     staged_index_.clear();
     root_ = IndexNode::gallery("");
