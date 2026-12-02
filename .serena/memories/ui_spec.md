@@ -617,3 +617,10 @@ all nested originals and empty galleries. This applies to grid, favorites/tag
 collections, and advanced search. Overlapping selections export once. Existing
 names are suffixed, never merged/overwritten. Progress counts files and folders
 as items; Esc keeps completed output and stops between entries.
+
+## Save failure recovery
+Imports shows the metadata failure reason, operation, DB/OS codes and attempt count.
+Recoverable directory failures offer R (Retry save) and advise keeping the vault open;
+the gallery import footer also reports unsaved changes, including failed tag edits.
+Retries save the live snapshot and resume pending imports. Busy/locked transactions
+retry automatically up to three times; other failures require intervention.

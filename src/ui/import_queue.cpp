@@ -353,6 +353,7 @@ void ImportQueue::begin_session(vault::Vault& v, vault::CommitLane& lane)
     // Phase 73: App must start the lane and install the router before begin_session
     assert(lane.running() && "App must start the lane before begin_session");
     worker_stop_ = false;
+    save_paused_ = false;
     batch_ended_ = false;  // Re-arm the latch for the new session
     worker_ = std::jthread([this]() { worker_loop(); });
 }
@@ -676,10 +677,14 @@ void ImportQueue::mark_task_imported(uint64_t task_id)
 
 int ImportQueue::drain(double dt)
 {
-    // Collect records to process without holding the lock for vault operations
+    // Collect records to process without holding the lock for vault operations.
     std::deque<StagedRecord> to_process;
     {
         std::lock_guard lock(mu_);
+        const bool was_paused = save_paused_;
+        save_paused_ = lane_failed();
+        if (save_paused_) return 0;  // Retain records until a successful save.
+        if (was_paused) worker_cv_.notify_one();
         to_process = std::move(records_);
         records_.clear();
     }
@@ -778,13 +783,35 @@ bool ImportQueue::apply_tag_review(const DatasetTagReview& pending, const Import
 bool ImportQueue::busy() const
 {
     std::lock_guard lock(mu_);
-    // Busy only if there are unfinished tasks or pending records
+    // Protect unsaved edits from idle auto-lock and use the explicit-lock warning,
+    // even when a synchronous tag edit failed without any import tasks.
+    if (lane_failed()) return true;
+    // Otherwise busy if there are unfinished tasks or pending records
     for (const auto& t : tasks_) {
         if (!t.finished()) {
             return true;
         }
     }
     return !records_.empty();
+}
+
+std::string ImportQueue::save_error() const
+{
+    return lane_ ? lane_->error_message() : std::string{};
+}
+
+bool ImportQueue::can_retry_save() const
+{
+    return lane_ && lane_->can_retry();
+}
+
+bool ImportQueue::retry_save()
+{
+    if (!lane_ || !v_ || exclusive_ || aborted_ || !lane_->retry_snapshot()) return false;
+    std::lock_guard lock(mu_);
+    save_paused_ = false;
+    worker_cv_.notify_one();
+    return true;
 }
 
 bool ImportQueue::lane_failed() const
@@ -837,7 +864,7 @@ std::string ImportQueue::footer_summary() const
 
     std::string error_msg;
     if (lane_ && lane_->failed()) {
-        error_msg = "vault write error";
+        error_msg = "Changes not saved: " + save_error();
     }
 
     return footer_import_summary(infos, lane_ && lane_->failed(), error_msg);
@@ -848,7 +875,7 @@ bool ImportQueue::has_available_work() const
 {
     using enum ImportTaskState;
     const bool stop = worker_stop_.load();
-    const bool excl = exclusive_.load();
+    const bool excl = exclusive_.load() || save_paused_;
 
     // Check for queued/running work
     for (const auto& t : tasks_) {

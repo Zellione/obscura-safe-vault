@@ -16,6 +16,10 @@ production facade benchmarks, and Linux-only cleanup. Validation is in progress.
 
 ## Phase index
 
+Vault save recovery: specific metadata transaction diagnostics, bounded busy retries,
+retained pending imports, and an explicit retry-save action. See
+[save diagnostics and recovery](docs/roadmap/vault-save-recovery.md).
+
 Hardware decode fallback follow-up: accept FFmpeg's software pixel format after
 hardware setup rejection, retry failed packet submission in software without
 losing the keyframe, and drain buffered output before retrying input or EOF.

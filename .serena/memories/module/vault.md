@@ -636,3 +636,14 @@ object IDs, verification counters, and DFS source ordinals. Both deep verificati
 passes share corruption-finding handling. Metadata comparison identifies the specific
 field; video write failures are distinguished from source-reader failure. Node IDs
 are generated once by resume mapping, not by metadata cloning.
+
+## Metadata save diagnostics and recovery
+`Database::sync_metadata` retains `CommitDiagnostic` (static operation, DbStatus,
+SQLite extended code, system errno, attempt count, safe-retry flag) before rollback.
+Busy/locked transactions retry at most three times with 100 ms busy waits and 25/50 ms
+backoff; other failures require intervention. Failed rollback/corruption/version errors
+block retries. No SQL error text or decrypted metadata is logged. `ReadSession` exposes
+the last diagnostic under its state mutex, including synchronous edits outside the lane.
+`CommitLane::failed/error_message/can_retry/retry_snapshot` shares that directory state;
+manual retry persists the live tree plus staged objects and clears failure on success.
+Legacy writers retain their hard stop. Pending changes are lost on lock/exit.

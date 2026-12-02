@@ -2,6 +2,7 @@
 
 #include "crypto/random.h"
 #include "image/thumbnail.h"
+#include "platform/error_log.h"
 #include "vault/safe_name.h"
 
 #include "monocypher.h"
@@ -505,19 +506,39 @@ DbStatus ReadSession::commit_conversion_batch(std::span<const ConversionEntry> e
     return Ok;
 }
 
+CommitDiagnostic ReadSession::commit_diagnostic() const noexcept
+{
+    const std::lock_guard lock(state_mutex_);
+    return commit_diagnostic_;
+}
+
 ReadStatus ReadSession::commit_metadata(const IndexNode& root, const VaultSettings& settings,
                                         std::span<const SavedSearch> searches) noexcept
 {
     const std::lock_guard lock(state_mutex_);
-    if (!unlocked_ || !database_ || !session_lock_) return ReadStatus::IoError;
-    if (const auto status = database_->sync_metadata(root, settings, searches, staged_objects_);
-        status != DbStatus::Ok)
+    if (!unlocked_ || !database_ || !session_lock_) {
+        commit_diagnostic_ = {DbStatus::IoError, "writer session", 0, 0, 1, false};
+        return ReadStatus::IoError;
+    }
+    if (commit_diagnostic_.status != DbStatus::Ok && !commit_diagnostic_.retry_safe)
+        return map_db(commit_diagnostic_.status);
+    const auto status = database_->sync_metadata(root, settings, searches, staged_objects_);
+    commit_diagnostic_ = database_->commit_diagnostic();
+    if (status != DbStatus::Ok) {
+        platform::log_error("Vault",
+                            "metadata save failed: " + commit_error_message(commit_diagnostic_));
         return map_db(status);
+    }
     root_ = root;
     settings_ = settings;
     saved_searches_.assign(searches.begin(), searches.end());
     auto refs = database_->object_references();
-    if (refs.status != DbStatus::Ok) return map_db(refs.status);
+    if (refs.status != DbStatus::Ok) {
+        commit_diagnostic_ = {refs.status, "refresh committed objects", 0, 0, 1, false};
+        platform::log_error("Vault",
+                            "metadata refresh failed: " + commit_error_message(commit_diagnostic_));
+        return map_db(refs.status);
+    }
     objects_ = std::move(refs.value);
     rebuild_object_index();
     return ReadStatus::Ok;
@@ -606,6 +627,7 @@ void ReadSession::lock() noexcept
     database_.reset();
     objects_.clear();
     object_index_.clear();
+    commit_diagnostic_ = {};
     staged_objects_.clear();
     staged_index_.clear();
     root_ = IndexNode::gallery("");

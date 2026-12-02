@@ -1456,10 +1456,14 @@ void App::render_frame()  // NOSONAR cpp:S3776 -- ordered overlay composition
                 r.draw_text(font_, px + (pw - tw) / 2, y, s, c);
             };
 
-            const std::string confirm_text = ui::import_lock_confirm_text(
-                static_cast<int>(import_ui_.queue.snapshot().size()));
+            const std::string confirm_text =
+                ui::import_lock_confirm_text(static_cast<int>(import_ui_.queue.snapshot().size()),
+                                             import_ui_.queue.lane_failed());
             centered(ui::fit_text(font_, confirm_text, pw - 32), py + 28, TEXT);
-            centered("[Y] Discard & lock        [N] Keep importing", py + ph - 50, TEXT_DIM);
+            const std::string choices = import_ui_.queue.lane_failed()
+                                            ? "[Y] Discard changes    [N] Keep vault open"
+                                            : "[Y] Discard & lock        [N] Keep importing";
+            centered(ui::fit_text(font_, choices, pw - 32), py + ph - 50, TEXT_DIM);
         }
         // Phase 92: clipboard-confirm modal (default-cancel; after the other
         // modals so it stays on top). The pending payload is never drawn — it

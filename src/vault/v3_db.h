@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -30,6 +31,19 @@ enum class DbStatus {
 };
 
 enum class NodeType : uint8_t { Gallery = 0, Image = 1, Video = 2 };
+
+// Static labels and numeric codes only: never retain SQLite error text or SQL values.
+struct CommitDiagnostic {
+    DbStatus status = DbStatus::Ok;
+    const char* operation = "none";
+    int sqlite_code = 0;
+    int system_code = 0;
+    int attempts = 0;
+    bool retry_safe = false;
+};
+[[nodiscard]] std::string commit_error_message(const CommitDiagnostic& diagnostic);
+// Thread-local, consumed before BEGIN or COMMIT; deterministic failure coverage.
+void inject_metadata_failure_for_test(int sqlite_code, int count, bool at_commit = false) noexcept;
 
 struct NodeRecord {
     Id node_id{};
@@ -209,6 +223,10 @@ public:
     sync_metadata(const IndexNode& root, const VaultSettings& settings,
                   std::span<const SavedSearch> searches,
                   std::span<const ObjectRecord> staged_objects = {}) noexcept;
+    [[nodiscard]] CommitDiagnostic commit_diagnostic() const noexcept
+    {
+        return commit_diagnostic_;
+    }
     [[nodiscard]] DbStatus commit_conversion_batch(std::span<const ConversionEntry> entries,
                                                    std::span<const ObjectRecord> objects) noexcept;
     [[nodiscard]] DbStatus begin_conversion(const ConversionMarker& marker) noexcept;
@@ -228,6 +246,10 @@ private:
     open_raw(const std::filesystem::path& path,
              std::span<const uint8_t, crypto::KEY_SIZE> database_key, int flags) noexcept;
     explicit Database(sqlite3* handle) noexcept : handle_(handle) {}
+    [[nodiscard]] DbStatus sync_metadata_once(const IndexNode& root, const VaultSettings& settings,
+                                              std::span<const SavedSearch> searches,
+                                              std::span<const ObjectRecord> objects) noexcept;
+    CommitDiagnostic commit_diagnostic_;
     sqlite3* handle_ = nullptr;
 };
 

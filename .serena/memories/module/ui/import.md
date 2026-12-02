@@ -218,3 +218,15 @@ Picker encryption probes use complete ordered volume sets and open the existing
 masked password dialog for encrypted 7z/RAR (including hidden names). Passwords
 move under the queue mutex into worker-local SecureBytes and are wiped after use;
 the UI field clears after enqueue. Missing/wrong root passwords fail visibly.
+
+## Save recovery
+`ImportQueue::drain` pauses attachment when the commit lane reports failure and holds
+pending records. `save_paused_` prevents starting further worker tasks; an in-flight
+task may finish staging. `save_error`, `can_retry_save`, and `retry_save` expose directory
+metadata diagnostics and manual recovery, including failed synchronous tag edits.
+The Imports screen offers R to retry safe saves and displays reason/operation/codes;
+the footer reports unsaved changes. A successful retry resumes the queue. Closing or
+locking still discards unsaved metadata; keep the vault open for recovery.
+
+Save failures count as queue busy, suppressing idle auto-lock and triggering the existing
+explicit-lock confirmation even for tag-only edits. Confirmed lock/exit still discards them.

@@ -114,6 +114,9 @@ public:
     // ---- observation (main thread / render) ----
     [[nodiscard]] bool busy() const;                 // running or queued work
     [[nodiscard]] bool lane_failed() const;
+    [[nodiscard]] std::string save_error() const;
+    [[nodiscard]] bool can_retry_save() const;
+    [[nodiscard]] bool retry_save();
     [[nodiscard]] std::vector<ImportTaskInfo> snapshot() const;
     [[nodiscard]] std::string footer_summary() const;   // footer_import_summary(...)
 
@@ -227,6 +230,7 @@ private:
     std::deque<Task> tasks_;
     uint64_t next_task_id_ = 1;
     std::atomic<bool> exclusive_{false};
+    bool save_paused_ = false;  // guarded by mu_
     std::atomic<bool> worker_stop_{false};
 
     // Phase 68 test seam; guarded by mu_. Called (copied out under lock) once

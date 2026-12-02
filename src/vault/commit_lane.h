@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -45,7 +46,13 @@ public:
     // false if the lane has failed. Safe to call with nothing pending.
     [[nodiscard]] bool flush();
 
-    // A disk write failed; the lane refuses further work (hard stop per spec).
+    // MAIN THREAD: explicitly retry a rolled-back directory save, preserving
+    // the live tree and staged objects. Legacy writes remain a hard stop.
+    [[nodiscard]] bool retry_snapshot();
+    [[nodiscard]] bool can_retry() const noexcept;
+    [[nodiscard]] std::string error_message() const;
+
+    // A save failed; includes synchronous directory edits outside the lane.
     [[nodiscard]] bool failed() const noexcept;
 
     // Drain, join, and detach from the vault without locking it. Idempotent.

@@ -363,3 +363,63 @@ TEST(v3_db_conversion_batch_rolls_back_nodes_objects_and_mapping_together)
     opened.database.reset();
     fs::remove_all(dir);
 }
+
+TEST(v3_metadata_commit_diagnostics_and_bounded_retry)
+{
+    using namespace vault::v3;
+    const auto dir = db_temp_dir();
+    auto opened = Database::create(dir / "vault.db", DB_KEY, ROOT_ID);
+    REQUIRE(opened.database);
+    auto root = vault::IndexNode::gallery("");
+    root.node_id = ROOT_ID;
+    inject_metadata_failure_for_test(SQLITE_BUSY, 2);
+    CHECK(opened.database->sync_metadata(root, {}, {}) == DbStatus::Ok);
+    CHECK_EQ(opened.database->commit_diagnostic().attempts, 3);
+    CHECK_EQ(opened.database->settings().value.app_generation, uint64_t{1});
+    inject_metadata_failure_for_test(SQLITE_BUSY, 3);
+    CHECK(opened.database->sync_metadata(root, {}, {}) == DbStatus::Busy);
+    CHECK_EQ(opened.database->commit_diagnostic().attempts, 3);
+    CHECK(opened.database->commit_diagnostic().retry_safe);
+    CHECK_EQ(opened.database->commit_diagnostic().sqlite_code, SQLITE_BUSY);
+    inject_metadata_failure_for_test(SQLITE_FULL, 1, true);
+    CHECK(opened.database->sync_metadata(root, {}, {}) == DbStatus::DiskFull);
+    CHECK_EQ(opened.database->commit_diagnostic().attempts, 1);
+    CHECK(opened.database->commit_diagnostic().retry_safe);
+    CHECK(opened.database->sync_metadata(root, {}, {}) == DbStatus::Ok);
+    inject_metadata_failure_for_test(SQLITE_IOERR_FSYNC, 1, true);
+    CHECK(opened.database->sync_metadata(root, {}, {}) == DbStatus::IoError);
+    CHECK_EQ(opened.database->commit_diagnostic().sqlite_code, SQLITE_IOERR_FSYNC);
+    CHECK_EQ(opened.database->commit_diagnostic().attempts, 1);
+    CHECK(opened.database->commit_diagnostic().retry_safe);
+    CHECK_EQ(opened.database->settings().value.app_generation, uint64_t{2});
+    CHECK(opened.database->sync_metadata(root, {}, {}) == DbStatus::Ok);
+    root.children.push_back(vault::IndexNode::gallery(std::string(256, 'x')));
+    root.children.back().node_id = CHILD_ID;
+    CHECK(opened.database->sync_metadata(root, {}, {}) == DbStatus::Constraint);
+    const auto diagnostic = opened.database->commit_diagnostic();
+    CHECK_EQ(diagnostic.sqlite_code, SQLITE_CONSTRAINT_CHECK);
+    CHECK_EQ(diagnostic.attempts, 1);
+    CHECK_EQ(std::string_view(diagnostic.operation), std::string_view("nodes"));
+    CHECK(diagnostic.retry_safe);
+    CHECK_EQ(opened.database->settings().value.app_generation, uint64_t{3});
+    opened.database.reset();
+    fs::remove_all(dir);
+}
+
+TEST(v3_metadata_corruption_is_not_retried)
+{
+    using namespace vault::v3;
+    const auto dir = db_temp_dir();
+    auto opened = Database::create(dir / "vault.db", DB_KEY, ROOT_ID);
+    REQUIRE(opened.database);
+    auto root = vault::IndexNode::gallery("");
+    root.node_id = ROOT_ID;
+    inject_metadata_failure_for_test(SQLITE_CORRUPT, 1);
+    CHECK(opened.database->sync_metadata(root, {}, {}) == DbStatus::WrongKeyOrCorrupt);
+    CHECK_EQ(opened.database->commit_diagnostic().attempts, 1);
+    CHECK_FALSE(opened.database->commit_diagnostic().retry_safe);
+    CHECK(opened.database->sync_metadata(root, {}, {}) == DbStatus::WrongKeyOrCorrupt);
+    CHECK_EQ(opened.database->settings().value.app_generation, uint64_t{0});
+    opened.database.reset();
+    fs::remove_all(dir);
+}

@@ -1,0 +1,32 @@
+# Vault save diagnostics and recovery
+
+Directory metadata save failures now retain the failing operation, classified reason,
+SQLite extended result code, OS error code, and number of attempts. Logs contain only
+static labels and numeric codes, never database error text, SQL values, tags, or names.
+The Imports banner and gallery import footer display the same diagnostic, including
+failures from synchronous tag/settings edits outside the commit lane.
+
+Busy/locked failures receive at most three transaction attempts, with a 100 ms SQLite
+busy timeout per attempt and 25/50 ms delays between attempts. Every retry requires
+successful rollback and restored autocommit. The connection's normal 5 s timeout is
+restored afterwards. Disk-full, I/O, constraint, validation, corruption, and version
+errors are not automatically retried. Corruption/version errors and failed rollback
+prevent further attempts on that database session.
+
+For a recoverable failure, keep the vault open, address the reported cause, then open
+Imports (Shift+I) and press R to retry saving the live snapshot. This also saves pending
+tag edits. Successfully saved changes clear the error and resume pending import work.
+The queue pauses attachment and the start of further tasks after observing a failure;
+an already-running worker may finish staging its task. Pending objects and records
+remain in memory/session storage for recovery. No plaintext recovery file is created.
+Legacy single-file writers retain their existing hard-stop behavior.
+
+A failed save is not durable. Failed saves count as busy, suppressing idle auto-lock
+and using the existing explicit-lock confirmation. Confirming lock or exiting still destroys unsaved
+in-memory metadata; the banner advises keeping the vault open and original inputs.
+This change does not recover metadata already lost by closing a previous session.
+
+Regression coverage exercises exhausted/recovered busy retries, full-disk failure
+before COMMIT with rollback, constraint diagnostics, fatal corruption, pending image
+and tag persistence after manual retry, and paused import queue recovery followed by
+cold reopen. Debug, Release, ASAN and no-AV checks plus PR CI are delivery gates.

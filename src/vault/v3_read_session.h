@@ -89,6 +89,7 @@ public:
                                            CancellationToken cancel = {}) const noexcept;
     [[nodiscard]] ReadStatus commit_metadata(const IndexNode& root, const VaultSettings& settings,
                                              std::span<const SavedSearch> searches) noexcept;
+    [[nodiscard]] CommitDiagnostic commit_diagnostic() const noexcept;
     [[nodiscard]] ReadStatus stage_object(const Id& node_id, ObjectRole role, uint8_t media_format,
                                           std::span<const uint8_t> plaintext,
                                           ObjectInfo* info = nullptr) noexcept;
@@ -141,6 +142,7 @@ private:
     std::vector<SavedSearch> saved_searches_;
     bool unlocked_ = false;
     VerificationReport quick_open_report_;
+    CommitDiagnostic commit_diagnostic_;
     mutable std::mutex state_mutex_;
 };
 

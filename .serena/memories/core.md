@@ -103,7 +103,9 @@ Append chunks → fsync → write index to inactive slot → fsync → flip `act
   - `write_fp_` guarded by `write_mutex_` — worker appends chunks in whole-chunk holds.
   - `header_mutex_` — separate guard for slot-field mutations during commit.
 - **CommitLane owns a jthread** — batches index writes (N=32 files or 2s), generation-ordered with coalescing (newest blob wins).
-  Flush on queue drain, cancel, lock (auto-stop before key wipe), shutdown. Write failure halts queue (hard stop, error on status page).
+  Flush on queue drain, cancel, lock (auto-stop before key wipe), shutdown. Legacy write failure hard-stops the lane. Directory metadata failures retain typed diagnostics,
+  retry busy transactions up to three times, and pause import attachment until a successful save;
+  Imports offers R for safe manual retry (see mem:module/vault).
   Crash mid-batch loses at most the last batch's index entries; orphans reclaimable by compact.
 
 **Phase 65 blocking-job concurrency model:**

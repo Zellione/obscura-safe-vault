@@ -1,4 +1,6 @@
+#include <sqlite3.h>
 #include "test_framework.h"
+#include "vault/v3_db.h"
 
 #include "ui/import_queue.h"
 #include "ui/import_queue_test_helpers.h"
@@ -1220,5 +1222,44 @@ TEST(import_queue_nested_tag_review_maps_each_gallery_and_survives_reopen)
         REQUIRE(node->tags.size() == 1);
         CHECK_EQ(node->tags.front().view(), "Existing");
     }
+    ziptest::cleanup_dir(dir);
+}
+
+TEST(import_queue_directory_save_failure_pauses_and_retries)
+{
+    const auto dir = ziptest::fresh_dir("queue_retry");
+    const auto path = dir / "vault.osv";
+    vault::Vault v;
+    REQUIRE(vaulttest::make_directory_vault(v, path));
+    vault::CommitLane lane;
+    lane.start(v);
+    v.set_commit_router(&lane);
+    ui::ImportQueue queue;
+    queue.begin_session(v, lane);
+    vault::v3::inject_metadata_failure_for_test(SQLITE_FULL, 1, true);
+    CHECK(v.add_tag("", "unsaved-tag") == vault::VaultResult::IoError);
+    REQUIRE(queue.lane_failed());
+    CHECK(queue.busy());  // Includes tag-only failures: suppress idle auto-lock.
+    CHECK_EQ(queue.drain(1), 0);
+    const auto bytes = ziptest::fake_jpeg(73);
+    const auto input = dir / "original.jpg";
+    std::ofstream(input, std::ios::binary)
+        .write(reinterpret_cast<const char*>(bytes.data()),
+               static_cast<std::streamsize>(bytes.size()));
+    (void)queue.enqueue_files({input}, "photos");
+    CHECK_EQ(queue.drain(1), 0);
+    CHECK(queue.save_error().find("disk full") != std::string::npos);
+    CHECK(queue.footer_summary().find("Changes not saved") != std::string::npos);
+    REQUIRE(queue.can_retry_save());
+    REQUIRE(queue.retry_save());
+    REQUIRE(drain_until_idle(queue));
+    queue.end_session();
+    REQUIRE(lane.flush());
+    lane.stop();
+    v.lock();
+    REQUIRE(ziptest::open_vault(path, v));
+    REQUIRE(v.resolve_node("photos/original.jpg"));
+    CHECK_EQ(v.resolve_node("")->tags.size(), size_t{1});
+    v.lock();
     ziptest::cleanup_dir(dir);
 }

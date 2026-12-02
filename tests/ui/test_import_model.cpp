@@ -391,3 +391,9 @@ TEST(import_failure_log_line_never_emits_empty_halves)
     CHECK_EQ(ui::import_failure_log_line("bad.zip", ""),
              std::string("bad.zip: import failed"));
 }
+
+TEST(import_lock_confirm_warns_about_unsaved_tag_only_edits)
+{
+    CHECK(ui::import_lock_confirm_text(0, true).find("Unsaved changes will be lost") !=
+          std::string::npos);
+}

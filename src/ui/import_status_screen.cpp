@@ -151,6 +151,10 @@ void ImportStatusScreen::handle_key(const SDL_KeyboardEvent& key)
             if (const int sel = sel_index(); sel >= 0) (void)queue_.cancel(rows_[static_cast<size_t>(sel)].id);
             break;
         }
+        case SDLK_R:
+            if (!key.repeat && queue_.can_retry_save()) (void)queue_.retry_save();
+            mark_dirty();
+            break;
         case SDLK_C:
             queue_.clear_finished();
             break;
@@ -213,7 +217,10 @@ void ImportStatusScreen::render(gfx::Renderer& r)
     if (queue_.lane_failed()) {
         const SDL_FRect banner{0, 110, W, BANNER_H};
         r.draw_rect(banner, DANGER);  // full-width error banner
-        const std::string error_msg = "Vault write failed — imports halted. Committed items are safe.";
+        const std::string error_msg =
+            "Changes not saved: " + queue_.save_error() +
+            (queue_.can_retry_save() ? " — [R] Retry save; keep vault open"
+                                     : " — recovery unavailable; keep originals");
         r.draw_text(font_, OX, 110 + (BANNER_H - ph) * 0.5f,
                    fit_text(font_, error_msg, W - 2 * OX), TEXT);
         list_top = 110 + BANNER_H;
@@ -252,13 +259,15 @@ void ImportStatusScreen::render(gfx::Renderer& r)
 
 std::vector<HelpGroup> ImportStatusScreen::help_groups() const
 {
-    return {{"Imports", {
-        {"Up/Down", "Move selection"},
-        {"Del", "Cancel task"},
-        {"Ctrl+Up/Down", "Reorder queued"},
-        {"C", "Clear finished"},
-        {"Esc/Q/Shift+I", "Back"},
-    }}};
+    return {{"Imports",
+             {
+                 {"Up/Down", "Move selection"},
+                 {"Del", "Cancel task"},
+                 {"Ctrl+Up/Down", "Reorder queued"},
+                 {"C", "Clear finished"},
+                 {"R", "Retry unsaved changes after a recoverable save failure"},
+                 {"Esc/Q/Shift+I", "Back"},
+             }}};
 }
 
 } // namespace ui

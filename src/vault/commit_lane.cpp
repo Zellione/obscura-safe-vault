@@ -2,9 +2,10 @@
 
 #include <cassert>
 
-#include "vault.h"
 #include "index_io.h"
 #include "platform/error_log.h"
+#include "v3_read_session.h"
+#include "vault.h"
 
 namespace vault {
 
@@ -33,9 +34,10 @@ bool CommitLane::enqueue_snapshot()
         if (stopping_.load()) return false;
         if (v_->commit_index() != VaultResult::Ok) {
             failed_.store(true);
-            platform::log_error("Vault", "commit lane: directory metadata write failed");
+            platform::log_error("Vault", "commit lane: " + error_message());
             return false;
         }
+        failed_.store(false);
         return true;
     }
 
@@ -91,7 +93,28 @@ bool CommitLane::flush()
 
 bool CommitLane::failed() const noexcept
 {
+    if (v_ && v_->v3_) return v_->v3_->commit_diagnostic().status != v3::DbStatus::Ok;
     return failed_.load();
+}
+
+bool CommitLane::can_retry() const noexcept
+{
+    return v_ && v_->v3_ && running() && !stopping_.load() &&
+           v_->v3_->commit_diagnostic().retry_safe;
+}
+
+bool CommitLane::retry_snapshot()
+{
+    if (!can_retry()) return false;
+    const bool saved = v_->commit_index() == VaultResult::Ok;
+    failed_.store(!saved);
+    return saved;
+}
+
+std::string CommitLane::error_message() const
+{
+    if (v_ && v_->v3_) return v3::commit_error_message(v_->v3_->commit_diagnostic());
+    return failed() ? "legacy index write failed; reopen required" : "";
 }
 
 void CommitLane::stop() noexcept
@@ -114,6 +137,7 @@ void CommitLane::stop() noexcept
     // App can destroy the lane while keeping the vault open (for example while
     // choosing another vault). Never leave its router pointing at freed storage.
     // Clear only our binding: a replacement lane may already own the router.
+    failed_.store(failed());
     if (v_ && v_->commit_router_ == this) v_->commit_router_ = nullptr;
     v_ = nullptr;
 }
