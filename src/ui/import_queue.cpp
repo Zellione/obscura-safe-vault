@@ -904,6 +904,7 @@ std::string ImportQueue::footer_summary() const
         error_msg = "Changes not saved: " + save_error();
     }
 
+    if (!lane_failed() && saving()) return "Saving imported files...";
     return footer_import_summary(infos, lane_failed(), error_msg);
 }
 
@@ -1461,34 +1462,48 @@ void ImportQueue::request_save(bool retry)
         (void)lane_->enqueue_snapshot();
         return;
     }
-    // Unlike legacy serialization this transfers tree ownership until poll_save.
-    // v3's session mutex serializes object publication with metadata sync.
+    // Copy secure metadata on the tree-owning thread. The worker must never
+    // borrow the live tree: the user can keep browsing and editing it.
     save_.done.store(false);
     save_.succeeded = false;
+    save_.worker_error = false;
     try {
+        save_.snapshot = lane_->prepare_directory_snapshot(retry);
+        if (!save_.snapshot) {
+            save_failed_ = true;
+            return;
+        }
         if (test_save_launch_hook_) test_save_launch_hook_();
-        save_.worker = std::jthread(&ImportQueue::run_save_worker, this, retry && lane_->failed());
+        save_.worker = std::jthread(&ImportQueue::run_save_worker, this);
     } catch (const std::bad_alloc&) {
+        if (save_.snapshot) lane_->cancel_directory_snapshot();
+        save_.snapshot.reset();
         save_failed_ = true;
         platform::log_error("Import", "not enough memory to start metadata save worker");
     } catch (const std::system_error&) {
+        if (save_.snapshot) lane_->cancel_directory_snapshot();
+        save_.snapshot.reset();
         save_failed_ = true;
         platform::log_error("Import", "could not start metadata save worker");
     }
 }
 
-void ImportQueue::run_save_worker(bool retry)
+void ImportQueue::run_save_worker()
 {
     const platform::PerfScope perf("import.save", 0.0);
     try {
-        save_.succeeded = retry ? lane_->retry_snapshot() : lane_->enqueue_snapshot();
+        save_.succeeded = lane_->commit_directory_snapshot(*save_.snapshot);
     } catch (const std::bad_alloc&) {
+        save_.worker_error = true;
         platform::log_error("Import", "metadata save ran out of memory");
     } catch (const std::length_error&) {
+        save_.worker_error = true;
         platform::log_error("Import", "metadata save exceeded a container size limit");
     } catch (const std::system_error&) {
+        save_.worker_error = true;
         platform::log_error("Import", "metadata save encountered a system error");
     }
+    lane_->cancel_directory_snapshot();
     save_.done.store(true);
 }
 
@@ -1503,7 +1518,10 @@ void ImportQueue::wait_for_save()
 {
     if (!saving()) return;
     save_.worker.join();
-    save_failed_ = !save_.succeeded;
+    save_.snapshot.reset();
+    // A newer synchronous edit may already have saved the live tree after the
+    // snapshot completed. Do not revive its obsolete database failure.
+    save_failed_ = save_.worker_error || (!save_.succeeded && lane_->failed());
 }
 
 void ImportQueue::maybe_end_batch()

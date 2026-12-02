@@ -146,6 +146,7 @@ private:
     CommitDiagnostic commit_diagnostic_;
     mutable std::mutex diagnostic_mutex_;  // Never block UI diagnostics on database I/O.
     mutable std::mutex state_mutex_;
+    mutable std::mutex object_mutex_;
 };
 
 }  // namespace vault::v3

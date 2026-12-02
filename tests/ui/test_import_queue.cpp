@@ -1334,6 +1334,7 @@ TEST(import_queue_small_batches_are_durable_without_shutdown_flush)
         }
         CHECK_EQ(queue.drain(0.001), 1);
         CHECK(queue.saving());
+        CHECK(queue.footer_summary().find("Saving imported files") != std::string::npos);
         REQUIRE(drain_until_idle(queue));
     }
     test_only_drop_without_flush(queue);

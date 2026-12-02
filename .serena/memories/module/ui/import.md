@@ -148,7 +148,8 @@ Import infrastructure: archive handling, plan building, vault population, import
   The producer queue caps at 256 records; cancellation/shutdown wake blocked producers.
   `maybe_end_batch()` saves once per busy-to-idle transition, ignoring finished history;
   enqueue re-arms the latch and a new empty session does not save. V3 saves run in
-  `save_`, transferring tree ownership until `poll_save()`/`wait_for_save()` joins.
+  `save_` against a private secure metadata snapshot; the live tree stays on the UI
+  thread. `poll_save()`/`wait_for_save()` joins before releasing the snapshot.
   No queue mutex is held across snapshot/disk I/O. Legacy snapshots retain their lane.
   **Phase 51:** `enqueue_folder(vault, folder_path, dest_gallery_path, progress)` enqueues an ImportTaskKind::Folder,
   mirroring `enqueue_files`. Multiple folder picks create multiple tasks (one per folder).
@@ -241,3 +242,12 @@ explicit-lock confirmation even for tag-only edits. Confirmed lock/exit still di
 Manual retry launches the same asynchronous save worker and is completed by poll_save;
 the UI continues to respect transferred tree ownership. Save-launch failures also
 expose retry. Tag APIs that restore old values on failure require reapplying the edit.
+
+Import saves now use `CommitLane::prepare_directory_snapshot` to clone secure metadata
+on the main thread, then `commit_directory_snapshot` off-thread. The worker no longer
+borrows the live tree. `saving()` reports persistence work, not exclusive tree ownership;
+rendering/navigation/input continue, and applied records refresh screens immediately.
+The footer shows save progress; there is no full-screen save modal. Later synchronous
+commits wait for the lane reservation before writing newer metadata. Failed launches
+cancel the reservation. `wait_for_save` distinguishes worker exceptions from a snapshot
+failure already superseded by a successful synchronous save.

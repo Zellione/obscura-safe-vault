@@ -72,6 +72,34 @@ bool CommitLane::enqueue_snapshot()
     return true;
 }
 
+std::unique_ptr<DirectorySnapshot> CommitLane::prepare_directory_snapshot(bool retry)
+{
+    if (!v_ || !v_->v3_ || !running() || stopping_.load() || (failed() && (!retry || !can_retry())))
+        return {};
+    auto snapshot = std::make_unique<DirectorySnapshot>(
+        DirectorySnapshot{v_->root_, v_->settings_, v_->saved_searches_});
+    std::lock_guard lock(mu_);
+    if (in_flight_ || pending_) return {};
+    in_flight_ = true;
+    return snapshot;
+}
+
+bool CommitLane::commit_directory_snapshot(const DirectorySnapshot& snapshot)
+{
+    const bool saved = v_->v3_->commit_metadata(snapshot.root, snapshot.settings,
+                                                snapshot.searches) == v3::ReadStatus::Ok;
+    failed_.store(!saved);
+    cancel_directory_snapshot();
+    return saved;
+}
+
+void CommitLane::cancel_directory_snapshot() noexcept
+{
+    std::lock_guard lock(mu_);
+    in_flight_ = false;
+    cv_.notify_all();
+}
+
 bool CommitLane::flush()
 {
     std::unique_lock lk(mu_);
@@ -87,7 +115,7 @@ bool CommitLane::flush()
     }
 
     // Lane is running: wait for pending work to complete
-    cv_.wait(lk, [this] { return (!pending_ && !in_flight_) || failed(); });
+    cv_.wait(lk, [this] { return !pending_ && !in_flight_; });
     return !failed();
 }
 
@@ -120,6 +148,8 @@ std::string CommitLane::error_message() const
 void CommitLane::stop() noexcept
 {
     if (!running()) return;
+
+    (void)flush();  // External directory snapshot workers must finish before detachment.
 
     // Signal the worker to stop.
     {

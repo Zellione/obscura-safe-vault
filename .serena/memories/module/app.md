@@ -307,7 +307,8 @@ those overlays may otherwise read a worker-owned vault tree. Split view owns
 and locks its additional pane vault independently of the app's active/warm slots.
 
 Import saves: App polls `ImportQueue::poll_save()` before screen updates and refreshes
-on completion. While `saving()`, it renders an animated save modal, gates navigation,
-input, help, screen updates, and idle lock, and retains quit requests. Busy imports
+on completion and immediately after attachments. Snapshot saves leave the live tree
+on the UI thread, so rendering, input, and navigation continue; progress is in the
+import footer. Busy/failed saves suppress idle lock and explicit lock/quit joins them. Busy imports
 keep the event loop ticking. Shutdown joins both maintenance and import saves
 before destroying screens or vaults.

@@ -39,7 +39,7 @@ struct DatasetTagReview {
 // tasks FIFO; per image file, decode+thumbnail runs on a small pool while
 // staging (encrypt+append) and record posting stay strictly in file order.
 // The main thread pumps drain() every frame to apply staged records to the
-// index tree (main thread except the explicit exclusive save window) and commits via the
+// index tree (main thread only) and commits immutable snapshots via the
 // App-owned CommitLane.
 class ImportQueue {
 public:
@@ -98,12 +98,11 @@ public:
     // ---- per-frame pump (main thread) ----
     // Apply staged records (ensure_gallery_path/attach_staged), advance the
     // batch policy, enqueue lane snapshots when due. Returns the number of
-    // records applied. Refresh only when saving() is false, or after poll_save()
-    // returns true; a drain can transfer tree ownership to the save worker.
+    // records applied. The save worker reads an immutable metadata snapshot;
+    // the live tree remains main-thread-owned and browsable during saving().
     int drain(double dt);
-    // While true, the save worker owns the tree. The host must not read/update
-    // screens, dispatch vault actions, or lock/destroy the vault. poll_save()
-    // reacquires ownership; end_session() also joins before touching the tree.
+    // While true a snapshot save is running. Browsing remains available;
+    // end_session() joins before locking/destroying the vault.
     [[nodiscard]] bool saving() const noexcept { return save_.worker.joinable(); }
     bool poll_save();
     void wait_for_save();
@@ -187,7 +186,7 @@ private:
     // Internal state helpers
     void maybe_end_batch();
     void request_save(bool retry = false);
-    void run_save_worker(bool retry);
+    void run_save_worker();
     bool post_record(StagedRecord record, const std::shared_ptr<vault::OpProgress>& progress);
     void mark_task_skipped(uint64_t task_id);
     void mark_task_imported(uint64_t task_id);
@@ -235,7 +234,9 @@ private:
     struct SaveState {
         std::atomic<bool> done{false};
         bool succeeded = false; // Main thread reads only after joining worker.
+        bool worker_error = false;
         std::jthread worker;
+        std::unique_ptr<vault::DirectorySnapshot> snapshot;
     };
     SaveState save_;
     // Main-thread-only test seam for thread-construction resource failures.

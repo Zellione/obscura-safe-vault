@@ -268,17 +268,17 @@ void ReadSession::rebuild_object_index()
             gather(child);
     };
     gather(root_);
-    object_index_.clear();
+    decltype(object_index_) next_index;
     for (const auto& object : objects_) {
         const auto found = nodes.find(object.node_id);
         if (found == nodes.end()) continue;
         auto& node = *found->second;
         const auto format = node.is_image() ? std::to_underlying(node.meta.format)
                                             : std::to_underlying(node.vmeta.container);
-        object_index_.try_emplace(std::pair{object.node_id, object.role}, object.object_id,
-                                  header_.vault_id, object.node_id, object.role, format,
-                                  object.plaintext_length, object.encrypted_length,
-                                  object.frame_plain_limit, object.frame_count);
+        next_index.try_emplace(std::pair{object.node_id, object.role}, object.object_id,
+                               header_.vault_id, object.node_id, object.role, format,
+                               object.plaintext_length, object.encrypted_length,
+                               object.frame_plain_limit, object.frame_count);
         using enum ObjectRole;
         if (node.is_image() && object.role == Thumbnail) {
             node.meta.thumb_offset = object_cache_identity(object.object_id, 2);
@@ -296,6 +296,8 @@ void ReadSession::rebuild_object_index()
                 node.vmeta.chunks[i].sequence = i;
         }
     }
+    const std::lock_guard objects_lock(object_mutex_);
+    object_index_.swap(next_index);
     // Imports can have published objects whose nodes have not yet reached the
     // main thread. Retain them until a snapshot actually attaches their owner.
     std::erase_if(staged_objects_,
@@ -306,7 +308,7 @@ void ReadSession::rebuild_object_index()
 
 std::optional<ObjectInfo> ReadSession::object_for(const Id& node_id, ObjectRole role) const noexcept
 {
-    const std::lock_guard lock(state_mutex_);
+    const std::lock_guard lock(object_mutex_);
     if (const auto staged = staged_index_.find({node_id, role}); staged != staged_index_.end())
         return staged->second;
     const auto found = object_index_.find({node_id, role});
@@ -501,6 +503,7 @@ DbStatus ReadSession::commit_conversion_batch(std::span<const ConversionEntry> e
     if (const auto status = database_->commit_conversion_batch(entries, staged_objects_);
         status != Ok)
         return status;
+    const std::lock_guard objects_lock(object_mutex_);
     for (const auto& [key, info] : staged_index_)
         object_index_.insert_or_assign(key, info);
     staged_objects_.clear();
@@ -566,6 +569,7 @@ ReadStatus ReadSession::stage_object(const Id& node_id, ObjectRole role, uint8_t
         staged_objects_.emplace_back(written.info.object_id, node_id, role,
                                      written.info.encrypted_length, written.info.plaintext_length,
                                      written.info.frame_plain_limit, written.info.frame_count, 0);
+        const std::lock_guard objects_lock(object_mutex_);
         staged_index_.insert_or_assign(std::pair{node_id, role}, written.info);
     } catch (...) {
         // The published immutable object stays unreferenced and is safe for later GC.
@@ -592,6 +596,7 @@ ReadStatus ReadSession::stage_object_stream(const Id& node_id, ObjectRole role,
         staged_objects_.emplace_back(written.info.object_id, node_id, role,
                                      written.info.encrypted_length, written.info.plaintext_length,
                                      written.info.frame_plain_limit, written.info.frame_count, 0);
+        const std::lock_guard objects_lock(object_mutex_);
         staged_index_.insert_or_assign(std::pair{node_id, role}, written.info);
     } catch (...) {
         return ReadStatus::IoError;
@@ -634,6 +639,7 @@ void ReadSession::lock() noexcept
     const std::lock_guard state_lock(state_mutex_);
     database_.reset();
     objects_.clear();
+    const std::lock_guard objects_lock(object_mutex_);
     object_index_.clear();
     record_commit_diagnostic({});
     staged_objects_.clear();

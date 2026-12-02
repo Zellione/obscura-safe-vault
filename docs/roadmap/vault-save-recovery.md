@@ -43,10 +43,25 @@ and obsolete nodes remain, roll back rather than silently retaining stale metada
 Tests reproduce the parent/empty-child failure, verify cold-reopen persistence of
 subsequent edits, and cover a failed COMMIT followed by explicit retry.
 
-The recovery action uses the asynchronous save worker from Phase 122. Diagnostic
+The recovery action uses an asynchronous save worker. Diagnostic
 reads use a separate short-lived mutex so they never wait for database I/O. Failed
 save-worker launches can also be retried after resource pressure clears.
 
 CI follow-up: pin the git-clang-format wrapper to the formatter major as well.
 The runner default wrapper started passing --list-ignored to clang-format-18, which
 rejects that flag and failed the lint job before examining code.
+
+## Browsing during import saves
+
+The import save worker receives a private secure metadata snapshot instead of borrowing
+the live gallery tree. The recurring full-screen saving popup and input/update/navigation
+blocks are removed; save progress stays in the import footer. Browsing and media reads
+continue while SQL metadata is committed. A later synchronous edit waits for the older
+snapshot before committing, preventing a stale save from overwriting newer edits.
+Lock/exit still joins the worker. Snapshot launch failures release their commit reservation.
+
+Immutable object lookup has a separate mutex from database writes. Replacement lookup
+maps are built off-lock and swapped briefly, so image/video reads do not wait on metadata
+fsync or a slow staging writer. Focused tests cover snapshot isolation, commit ordering,
+launch-failure cleanup, footer status, and a media read while a writer is deliberately
+held pending.

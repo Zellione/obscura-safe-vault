@@ -686,3 +686,10 @@ The transaction retains all FK checks and rejects any obsolete nodes left after 
 progress. Commit diagnostics have their own mutex, independent of long database I/O.
 Current transactional tag APIs roll back live tags on failure; reapply those edits
 after recovery. Retry persists only the current live snapshot, not reverted edits.
+
+Directory import saves capture `DirectorySnapshot` (secure root/settings/searches) and
+reserve `CommitLane::in_flight_` before worker launch. Snapshot workers access only the
+copy; `Vault::commit_index` waits for reserved saves before committing newer live edits.
+Flush/stop wait for completion even after failure. Failed launches cancel reservations.
+`ReadSession::object_mutex_` protects immutable object lookup separately from long SQL
+writes; cache replacements build off-lock and swap briefly, keeping media reads available.

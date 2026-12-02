@@ -107,7 +107,8 @@ reference an unpublished object. Password rewrap replaces and directory-syncs th
 header under the writer lease. Metadata schema upgrades do not rewrite objects.
 
 Tree access has one owner: normally the UI thread; tag/bulk-rename/maintenance
-jobs and import saves explicitly transfer ownership until their worker is joined.
+jobs explicitly transfer ownership until their worker is joined. Import save workers
+use private secure snapshots, leaving the live tree on the UI thread.
 The App gates conflicting screen access and waits before vault/key teardown.
 Import producers stage objects independently under the directory session mutex;
 bounded UI drains attach records and trigger background metadata saves.
@@ -139,3 +140,7 @@ Legacy retained writer only: append chunks → fsync → write index to inactive
 - Full `.osv` binary layout (header/chunk/index byte fields): `mem:vault_format`
 - UI/UX specification (screen designs, F1 help convention): `mem:ui_spec`
 - How this memory graph is meant to be structured/maintained: `mem:memory_maintenance`
+
+Directory import saves use private secure metadata snapshots; the live tree remains
+main-thread-owned while the worker commits. Later synchronous writes wait for older
+snapshot reservations; media lookup uses a separate mutex from SQL writes.

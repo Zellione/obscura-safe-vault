@@ -320,3 +320,35 @@ TEST(directory_delete_empty_subtree_recovers_and_allows_later_edits)
     v.lock();
     cleanup_dir(dir);
 }
+
+TEST(directory_save_snapshot_keeps_live_tree_available_and_orders_later_edits)
+{
+    const auto dir = fresh_dir("snapshot_browsing");
+    const auto path = dir / "vault.osv";
+    vault::Vault v;
+    REQUIRE(vaulttest::make_directory_vault(v, path));
+    REQUIRE(v.create_gallery("before") == vault::VaultResult::Ok);
+    vault::CommitLane lane;
+    lane.start(v);
+    v.set_commit_router(&lane);
+    auto snapshot = lane.prepare_directory_snapshot(false);
+    REQUIRE(snapshot);
+    // Browsing and main-thread edits use the live tree; the save reads a copy.
+    v.resolve_node("before")->name = "after";
+    CHECK_EQ(snapshot->root.children.front().name.view(), std::string_view("before"));
+    CHECK(v.resolve_node("after"));
+    std::atomic<bool> saved{false};
+    std::jthread worker([&] { saved = lane.commit_directory_snapshot(*snapshot); });
+    REQUIRE(v.add_tag("after", "newer-edit") == vault::VaultResult::Ok);
+    worker.join();
+    CHECK(saved.load());
+    REQUIRE(lane.flush());
+    lane.stop();
+    v.lock();
+    REQUIRE(ziptest::open_vault(path, v));
+    REQUIRE(v.resolve_node("after"));
+    CHECK(!v.resolve_node("before"));
+    CHECK_EQ(v.resolve_node("after")->tags.size(), size_t{1});
+    v.lock();
+    cleanup_dir(dir);
+}
