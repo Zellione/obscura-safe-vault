@@ -18,7 +18,8 @@ production facade benchmarks, and Linux-only cleanup. Validation is in progress.
 
 Vault save recovery: specific metadata transaction diagnostics, bounded busy retries,
 retained pending imports, an explicit retry-save action, and a fix for SQLite 1811
-when deleting a gallery containing empty subgalleries. See
+when deleting a gallery containing empty subgalleries. SonarCloud follow-up separates
+background save ownership and tightens multi-mutex locking. See
 [save diagnostics and recovery](docs/roadmap/vault-save-recovery.md).
 
 Hardware decode fallback follow-up: accept FFmpeg's software pixel format after

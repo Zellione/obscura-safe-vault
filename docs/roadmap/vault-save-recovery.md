@@ -65,3 +65,12 @@ maps are built off-lock and swapped briefly, so image/video reads do not wait on
 fsync or a slow staging writer. Focused tests cover snapshot isolation, commit ordering,
 launch-failure cleanup, footer status, and a media read while a writer is deliberately
 held pending.
+
+## SonarCloud follow-up
+
+Extract the background snapshot owner into `ImportSaveJob`, leaving scheduling and
+retry policy in `ImportQueue`. The job joins before releasing its secure snapshot;
+completion still accounts for newer synchronous commits. Conversion publication and
+session teardown use a single scoped lock for their state/object mutex pair.
+Encapsulate per-thread database fault injection and simplify diagnostic/conditional
+expressions without changing retry limits or the displayed recovery choices.

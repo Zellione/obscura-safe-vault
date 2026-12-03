@@ -76,8 +76,8 @@ std::unique_ptr<DirectorySnapshot> CommitLane::prepare_directory_snapshot(bool r
 {
     if (!v_ || !v_->v3_ || !running() || stopping_.load() || (failed() && (!retry || !can_retry())))
         return {};
-    auto snapshot = std::make_unique<DirectorySnapshot>(
-        DirectorySnapshot{v_->root_, v_->settings_, v_->saved_searches_});
+    auto snapshot =
+        std::make_unique<DirectorySnapshot>(v_->root_, v_->settings_, v_->saved_searches_);
     std::lock_guard lock(mu_);
     if (in_flight_ || pending_) return {};
     in_flight_ = true;

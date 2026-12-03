@@ -656,7 +656,7 @@ SQLite extended code, system errno, attempt count, safe-retry flag) before rollb
 Busy/locked transactions retry at most three times with 100 ms busy waits and 25/50 ms
 backoff; other failures require intervention. Failed rollback/corruption/version errors
 block retries. No SQL error text or decrypted metadata is logged. `ReadSession` exposes
-the last diagnostic under its state mutex, including synchronous edits outside the lane.
+the last diagnostic under its diagnostic mutex, including synchronous edits outside the lane.
 `CommitLane::failed/error_message/can_retry/retry_snapshot` shares that directory state;
 manual retry persists the live tree plus staged objects and clears failure on success.
 Legacy writers retain their hard stop. Pending changes are lost on lock/exit.
@@ -693,3 +693,8 @@ copy; `Vault::commit_index` waits for reserved saves before committing newer liv
 Flush/stop wait for completion even after failure. Failed launches cancel reservations.
 `ReadSession::object_mutex_` protects immutable object lookup separately from long SQL
 writes; cache replacements build off-lock and swap briefly, keeping media reads available.
+
+Conversion-batch publication and session teardown acquire state/object mutexes
+together with `std::scoped_lock`. Ordinary metadata commits retain the separate
+short object-cache critical sections so browsing does not wait on database I/O.
+Metadata fault injection is encapsulated in a function-local thread-local state.

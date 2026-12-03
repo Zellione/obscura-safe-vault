@@ -24,9 +24,17 @@ namespace vault::v3 {
 using enum DbStatus;
 namespace {
 
-thread_local int injected_metadata_code = 0;
-thread_local int injected_metadata_count = 0;
-thread_local bool injected_at_commit = false;
+struct MetadataFault {
+    int code = 0;
+    int count = 0;
+    bool at_commit = false;
+};
+
+MetadataFault& metadata_fault() noexcept
+{
+    static thread_local MetadataFault fault;
+    return fault;
+}
 
 class Statement {
 public:
@@ -82,11 +90,12 @@ DbStatus exec(sqlite3* db, std::string_view sql) noexcept
 DbStatus delete_absent_nodes(sqlite3* db) noexcept
 {
     while (true) {
-        const auto status = exec(
-            db,
-            "DELETE FROM nodes WHERE node_id NOT IN (SELECT node_id FROM osv_live_nodes) "
-            "AND NOT EXISTS (SELECT 1 FROM nodes AS child WHERE child.parent_id=nodes.node_id)");
-        if (status != Ok) return status;
+        if (const auto status = exec(
+                db, "DELETE FROM nodes WHERE node_id NOT IN (SELECT node_id FROM osv_live_nodes) "
+                    "AND NOT EXISTS (SELECT 1 FROM nodes AS child WHERE "
+                    "child.parent_id=nodes.node_id)");
+            status != Ok)
+            return status;
         if (sqlite3_changes(db) == 0) break;
     }
     Statement remaining{
@@ -944,9 +953,9 @@ DbStatus Database::commit_conversion_batch(std::span<const ConversionEntry> entr
 
 void inject_metadata_failure_for_test(int code, int count, bool at_commit) noexcept
 {
-    injected_metadata_code = code;
-    injected_metadata_count = count;
-    injected_at_commit = at_commit;
+    metadata_fault().code = code;
+    metadata_fault().count = count;
+    metadata_fault().at_commit = at_commit;
 }
 
 std::string commit_error_message(const CommitDiagnostic& diagnostic)
@@ -1009,7 +1018,8 @@ DbStatus Database::sync_metadata_once(const IndexNode& root,          // NOSONAR
     const char* operation = "begin";
     const auto failure = [&](DbStatus status, int injected = 0) {
         // Capture before ROLLBACK/statement cleanup overwrites SQLite's error.
-        const int code = injected ? injected : (handle_ ? sqlite3_extended_errcode(handle_) : 0);
+        const int database_code = handle_ ? sqlite3_extended_errcode(handle_) : 0;
+        const int code = injected ? injected : database_code;
         commit_diagnostic_ = {status,
                               operation,
                               code == SQLITE_OK || code == SQLITE_DONE || code == SQLITE_ROW ? 0
@@ -1026,9 +1036,9 @@ DbStatus Database::sync_metadata_once(const IndexNode& root,          // NOSONAR
         return status;
     };
     if (!handle_ || !id_valid(root.node_id) || !root.is_gallery()) return failure(InvalidArgument);
-    if (injected_metadata_count > 0 && !injected_at_commit) {
-        --injected_metadata_count;
-        return failure(map_status(injected_metadata_code), injected_metadata_code);
+    if (metadata_fault().count > 0 && !metadata_fault().at_commit) {
+        --metadata_fault().count;
+        return failure(map_status(metadata_fault().code), metadata_fault().code);
     }
     auto status = exec(handle_, "BEGIN IMMEDIATE");
     if (status != Ok) return failure(status);
@@ -1290,9 +1300,9 @@ DbStatus Database::sync_metadata_once(const IndexNode& root,          // NOSONAR
             add_saved_search({static_cast<int64_t>(i + 1), searches[i].name, searches[i].query});
     if (status != Ok) return failure(status);
     operation = "commit";
-    if (injected_metadata_count > 0 && injected_at_commit) {
-        --injected_metadata_count;
-        return failure(map_status(injected_metadata_code), injected_metadata_code);
+    if (metadata_fault().count > 0 && metadata_fault().at_commit) {
+        --metadata_fault().count;
+        return failure(map_status(metadata_fault().code), metadata_fault().code);
     }
     status = exec(handle_, "COMMIT");
     if (status != Ok) return failure(status);

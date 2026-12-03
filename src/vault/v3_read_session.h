@@ -121,7 +121,7 @@ public:
 
 private:
     friend class ::media::VideoSource;
-    void record_commit_diagnostic(CommitDiagnostic diagnostic) noexcept;
+    void record_commit_diagnostic(const CommitDiagnostic& diagnostic) noexcept;
     [[nodiscard]] bool materialize() noexcept;
     void rebuild_object_index();
     [[nodiscard]] bool build_children(IndexNode& parent, const Id& parent_id, unsigned depth,

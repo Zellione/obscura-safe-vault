@@ -498,12 +498,11 @@ DbStatus ReadSession::finish_conversion() noexcept
 DbStatus ReadSession::commit_conversion_batch(std::span<const ConversionEntry> entries) noexcept
 {
     using enum DbStatus;
-    const std::lock_guard lock(state_mutex_);
+    const std::scoped_lock lock(state_mutex_, object_mutex_);
     if (!unlocked_ || !database_ || !session_lock_) return IoError;
     if (const auto status = database_->commit_conversion_batch(entries, staged_objects_);
         status != Ok)
         return status;
-    const std::lock_guard objects_lock(object_mutex_);
     for (const auto& [key, info] : staged_index_)
         object_index_.insert_or_assign(key, info);
     staged_objects_.clear();
@@ -517,7 +516,7 @@ CommitDiagnostic ReadSession::commit_diagnostic() const noexcept
     return commit_diagnostic_;
 }
 
-void ReadSession::record_commit_diagnostic(CommitDiagnostic diagnostic) noexcept
+void ReadSession::record_commit_diagnostic(const CommitDiagnostic& diagnostic) noexcept
 {
     const std::lock_guard lock(diagnostic_mutex_);
     commit_diagnostic_ = diagnostic;
@@ -636,10 +635,9 @@ ReadStatus ReadSession::change_password(std::span<const uint8_t> old_password,
 
 void ReadSession::lock() noexcept
 {
-    const std::lock_guard state_lock(state_mutex_);
+    const std::scoped_lock lock(state_mutex_, object_mutex_);
     database_.reset();
     objects_.clear();
-    const std::lock_guard objects_lock(object_mutex_);
     object_index_.clear();
     record_commit_diagnostic({});
     staged_objects_.clear();

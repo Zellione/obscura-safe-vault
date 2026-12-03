@@ -1283,7 +1283,7 @@ bool App::apply_nav()
 
 bool App::maybe_auto_lock(double dt)
 {
-    if (import_ui_.queue.saving()) return false;
+    if (import_ui_.queue.save_job().running()) return false;
     // should_auto_lock also covers "a screen with a background import owns the
     // vault's file handle on a worker thread" (blocks_idle_lock), the session's
     // "keep unlocked" toggle (Phase 33), a busy import queue (Phase 50), and a
@@ -1327,7 +1327,7 @@ bool App::maybe_auto_lock(double dt)
 void App::update(double dt)  // NOSONAR cpp:S3776 -- ordered lifecycle coordinator
 {
     const platform::PerfScope perf("app.update", 10.0);
-    if (import_ui_.queue.poll_save() && screen_) {
+    if (import_ui_.queue.save_job().poll() && screen_) {
         screen_->on_vault_changed();
         screen_->mark_dirty();
     }
@@ -1442,9 +1442,8 @@ void App::update(double dt)  // NOSONAR cpp:S3776 -- ordered lifecycle coordinat
         screen_->on_vault_changed();
         screen_->mark_dirty();
     }
-    if (vault_state_.active && !import_ui_.queue.saving() &&
-        !import_tags_.active() && !maintenance_ui_.running &&
-        !(migration_ui_.job && migration_ui_.job->active()) &&
+    if (vault_state_.active && !import_ui_.queue.save_job().running() && !import_tags_.active() &&
+        !maintenance_ui_.running && !(migration_ui_.job && migration_ui_.job->active()) &&
         !(screen_ && screen_->blocks_idle_lock()) && !overlays_.settings.open &&
         !migration_ui_.offer_open && !migration_ui_.result_open && !import_ui_.lock_confirm.open) {
         if (auto pending = import_ui_.queue.take_tag_review()) {
@@ -1628,7 +1627,7 @@ void App::shutdown()
     if (migration_ui_.job) migration_ui_.job->abort_and_join();
     if (maintenance_ui_.future.valid()) maintenance_ui_.future.wait();
     maintenance_ui_.running = false;
-    import_ui_.queue.wait_for_save();
+    import_ui_.queue.save_job().wait();
     if (screen_) { screen_->on_exit(); screen_.reset(); }
     import_tags_.close();
     pending_import_tags_.reset();

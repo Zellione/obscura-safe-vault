@@ -306,7 +306,7 @@ Screen-owned blocking jobs receive input before global help/settings shortcuts;
 those overlays may otherwise read a worker-owned vault tree. Split view owns
 and locks its additional pane vault independently of the app's active/warm slots.
 
-Import saves: App polls `ImportQueue::poll_save()` before screen updates and refreshes
+Import saves: App polls `ImportQueue::save_job().poll()` before screen updates and refreshes
 on completion and immediately after attachments. Snapshot saves leave the live tree
 on the UI thread, so rendering, input, and navigation continue; progress is in the
 import footer. Busy/failed saves suppress idle lock and explicit lock/quit joins them. Busy imports
