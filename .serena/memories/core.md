@@ -107,7 +107,8 @@ reference an unpublished object. Password rewrap replaces and directory-syncs th
 header under the writer lease. Metadata schema upgrades do not rewrite objects.
 
 Tree access has one owner: normally the UI thread; tag/bulk-rename/maintenance
-jobs and import saves explicitly transfer ownership until their worker is joined.
+jobs explicitly transfer ownership until their worker is joined. Import save workers
+use private secure snapshots, leaving the live tree on the UI thread.
 The App gates conflicting screen access and waits before vault/key teardown.
 Import producers stage objects independently under the directory session mutex;
 bounded UI drains attach records and trigger background metadata saves.
@@ -123,7 +124,9 @@ Legacy retained writer only: append chunks → fsync → write index to inactive
   - `write_fp_` guarded by `write_mutex_` — worker appends chunks in whole-chunk holds.
   - `header_mutex_` — separate guard for slot-field mutations during commit.
 - **CommitLane owns a jthread** — batches index writes (N=32 files or 2s), generation-ordered with coalescing (newest blob wins).
-  Flush on queue drain, cancel, lock (auto-stop before key wipe), shutdown. Write failure halts queue (hard stop, error on status page).
+  Flush on queue drain, cancel, lock (auto-stop before key wipe), shutdown. Legacy write failure hard-stops the lane. Directory metadata failures retain typed diagnostics,
+  retry busy transactions up to three times, and pause import attachment until a successful save;
+  Imports offers R for safe manual retry (see mem:module/vault).
   Crash mid-batch loses at most the last batch's index entries; orphans reclaimable by compact.
 
 **Phase 65 blocking-job concurrency model:**
@@ -137,3 +140,7 @@ Legacy retained writer only: append chunks → fsync → write index to inactive
 - Full `.osv` binary layout (header/chunk/index byte fields): `mem:vault_format`
 - UI/UX specification (screen designs, F1 help convention): `mem:ui_spec`
 - How this memory graph is meant to be structured/maintained: `mem:memory_maintenance`
+
+Directory import saves use private secure metadata snapshots; the live tree remains
+main-thread-owned while the worker commits. Later synchronous writes wait for older
+snapshot reservations; media lookup uses a separate mutex from SQL writes.

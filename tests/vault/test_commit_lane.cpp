@@ -1,7 +1,9 @@
+#include <sqlite3.h>
 #include "test_framework.h"
 #include "ui/zip_test_helpers.h"
 #include "vault/commit_lane.h"
 #include "vault/staging.h"
+#include "vault/v3_db.h"
 #include "vault/vault.h"
 
 using vaulttest::make_legacy_writable_vault;
@@ -248,5 +250,105 @@ TEST(commit_lane_flush_stopped_lane_returns_immediately)
         // (Previous bug: would wait forever on CV with no thread to signal it)
         REQUIRE(lane.flush());
     }
+    cleanup_dir(dir);
+}
+
+TEST(directory_commit_failure_can_retry_pending_import_and_tags)
+{
+    const auto dir = fresh_dir("lane_retry");
+    const auto path = dir / "vault.osv";
+    {
+        vault::Vault v;
+        REQUIRE(vaulttest::make_directory_vault(v, path));
+        vault::CommitLane lane;
+        lane.start(v);
+        v.set_commit_router(&lane);
+        auto staged = vault::stage_image(v, fake_jpeg(42), "pending.jpg");
+        REQUIRE(staged.status == vault::VaultResult::Ok);
+        REQUIRE(vault::attach_staged(v, "", std::move(staged.node)) == vault::VaultResult::Ok);
+        vault::v3::inject_metadata_failure_for_test(SQLITE_FULL, 1, true);
+        REQUIRE(!lane.enqueue_snapshot());
+        CHECK(lane.failed());
+        CHECK(lane.error_message().find("disk full") != std::string::npos);
+        REQUIRE(lane.retry_snapshot());
+        CHECK(!lane.failed());
+        vault::v3::inject_metadata_failure_for_test(SQLITE_BUSY, 3);
+        CHECK(v.add_tag("pending.jpg", "pending-tag") == vault::VaultResult::Busy);
+        CHECK(lane.failed());
+        REQUIRE(lane.retry_snapshot());
+        CHECK(!lane.failed());
+        // Current tag APIs restore their live values on failure. Reapply the
+        // rejected edit after recovery rather than silently resurrecting it.
+        CHECK(v.resolve_node("pending.jpg")->tags.empty());
+        REQUIRE(v.add_tag("pending.jpg", "pending-tag") == vault::VaultResult::Ok);
+        lane.stop();
+    }
+    vault::Vault reopened;
+    REQUIRE(ziptest::open_vault(path, reopened));
+    CHECK_EQ(reopened.list("").size(), size_t{1});
+    crypto::SecureBytes recovered;
+    const auto* node = reopened.resolve_node("pending.jpg");
+    REQUIRE(node);
+    REQUIRE(reopened.read_image(*node, recovered) == vault::VaultResult::Ok);
+    CHECK(std::ranges::equal(recovered.as_span(), fake_jpeg(42)));
+    CHECK_EQ(reopened.search("pending-tag", vault::SearchScope::Images).size(), size_t{1});
+    reopened.lock();
+    cleanup_dir(dir);
+}
+
+TEST(directory_delete_empty_subtree_recovers_and_allows_later_edits)
+{
+    const auto dir = fresh_dir("delete_empty_subtree");
+    const auto path = dir / "vault.osv";
+    vault::Vault v;
+    REQUIRE(vaulttest::make_directory_vault(v, path));
+    REQUIRE(v.create_gallery("failed-import") == vault::VaultResult::Ok);
+    REQUIRE(v.create_gallery("failed-import/empty-child") == vault::VaultResult::Ok);
+    vault::CommitLane lane;
+    lane.start(v);
+    v.set_commit_router(&lane);
+    vault::v3::inject_metadata_failure_for_test(SQLITE_FULL, 1, true);
+    CHECK(v.remove_gallery("failed-import") == vault::VaultResult::IoError);
+    REQUIRE(lane.failed());
+    REQUIRE(lane.retry_snapshot());
+    REQUIRE(v.add_tag("", "after-delete") == vault::VaultResult::Ok);
+    lane.stop();
+    v.lock();
+    REQUIRE(ziptest::open_vault(path, v));
+    CHECK(v.list("").empty());
+    CHECK_EQ(v.resolve_node("")->tags.size(), size_t{1});
+    v.lock();
+    cleanup_dir(dir);
+}
+
+TEST(directory_save_snapshot_keeps_live_tree_available_and_orders_later_edits)
+{
+    const auto dir = fresh_dir("snapshot_browsing");
+    const auto path = dir / "vault.osv";
+    vault::Vault v;
+    REQUIRE(vaulttest::make_directory_vault(v, path));
+    REQUIRE(v.create_gallery("before") == vault::VaultResult::Ok);
+    vault::CommitLane lane;
+    lane.start(v);
+    v.set_commit_router(&lane);
+    auto snapshot = lane.prepare_directory_snapshot(false);
+    REQUIRE(snapshot);
+    // Browsing and main-thread edits use the live tree; the save reads a copy.
+    v.resolve_node("before")->name = "after";
+    CHECK_EQ(snapshot->root.children.front().name.view(), std::string_view("before"));
+    CHECK(v.resolve_node("after"));
+    std::atomic<bool> saved{false};
+    std::jthread worker([&] { saved = lane.commit_directory_snapshot(*snapshot); });
+    REQUIRE(v.add_tag("after", "newer-edit") == vault::VaultResult::Ok);
+    worker.join();
+    CHECK(saved.load());
+    REQUIRE(lane.flush());
+    lane.stop();
+    v.lock();
+    REQUIRE(ziptest::open_vault(path, v));
+    REQUIRE(v.resolve_node("after"));
+    CHECK(!v.resolve_node("before"));
+    CHECK_EQ(v.resolve_node("after")->tags.size(), size_t{1});
+    v.lock();
     cleanup_dir(dir);
 }

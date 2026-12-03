@@ -650,6 +650,17 @@ passes share corruption-finding handling. Metadata comparison identifies the spe
 field; video write failures are distinguished from source-reader failure. Node IDs
 are generated once by resume mapping, not by metadata cloning.
 
+## Metadata save diagnostics and recovery
+`Database::sync_metadata` retains `CommitDiagnostic` (static operation, DbStatus,
+SQLite extended code, system errno, attempt count, safe-retry flag) before rollback.
+Busy/locked transactions retry at most three times with 100 ms busy waits and 25/50 ms
+backoff; other failures require intervention. Failed rollback/corruption/version errors
+block retries. No SQL error text or decrypted metadata is logged. `ReadSession` exposes
+the last diagnostic under its diagnostic mutex, including synchronous edits outside the lane.
+`CommitLane::failed/error_message/can_retry/retry_snapshot` shares that directory state;
+manual retry persists the live tree plus staged objects and clears failure on success.
+Legacy writers retain their hard stop. Pending changes are lost on lock/exit.
+
 `rename_batch.*`: bounded PCRE2 preview/apply by stable node IDs. Preview retains
 secure before/after names and validates the final sibling namespace. Apply rejects
 stale IDs/parents/names, prepares rollback before mutation, and commits once.
@@ -668,3 +679,22 @@ ownership, materialize boundary inheritance, and never prune source branches aft
 failed destination preparation/commit. See vault_format for schema 3 persistence.
 `visit_bundle_tag_references` and its recursive `visit_explicit_tag_references`
 helper are header templates, preserving the caller's visitor type.
+
+Obsolete snapshot nodes are deleted leaf-first in batches: an unordered DELETE can
+raise SQLite 1811 when ON DELETE RESTRICT visits an obsolete parent before its child.
+The transaction retains all FK checks and rejects any obsolete nodes left after zero
+progress. Commit diagnostics have their own mutex, independent of long database I/O.
+Current transactional tag APIs roll back live tags on failure; reapply those edits
+after recovery. Retry persists only the current live snapshot, not reverted edits.
+
+Directory import saves capture `DirectorySnapshot` (secure root/settings/searches) and
+reserve `CommitLane::in_flight_` before worker launch. Snapshot workers access only the
+copy; `Vault::commit_index` waits for reserved saves before committing newer live edits.
+Flush/stop wait for completion even after failure. Failed launches cancel reservations.
+`ReadSession::object_mutex_` protects immutable object lookup separately from long SQL
+writes; cache replacements build off-lock and swap briefly, keeping media reads available.
+
+Conversion-batch publication and session teardown acquire state/object mutexes
+together with `std::scoped_lock`. Ordinary metadata commits retain the separate
+short object-cache critical sections so browsing does not wait on database I/O.
+Metadata fault injection is encapsulated in a function-local thread-local state.

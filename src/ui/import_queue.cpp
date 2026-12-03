@@ -358,7 +358,7 @@ void ImportQueue::begin_session(vault::Vault& v, vault::CommitLane& lane)
     // Phase 50: reset exclusive gate — a stale true from a torn-down screen must never
     // survive into a new session (would wedge imports forever).
     exclusive_ = false;
-    save_failed_ = false;
+    save_.failed_ = false;
 
     // Phase 50: abort idempotence is per-session; reset the flag so end_session can call
     // abort_and_flush and actually stop the worker. A stale aborted_=true would make
@@ -381,6 +381,7 @@ void ImportQueue::begin_session(vault::Vault& v, vault::CommitLane& lane)
     // Phase 73: App must start the lane and install the router before begin_session
     assert(lane.running() && "App must start the lane before begin_session");
     worker_stop_ = false;
+    save_paused_ = false;
     batch_ended_ = true;  // No empty save on unlock; enqueue re-arms the latch.
     worker_ = std::jthread([this]() { worker_loop(); });
 }
@@ -431,7 +432,7 @@ void ImportQueue::abort_and_flush()
         worker_.join();
     }
 
-    wait_for_save();
+    save_.wait();
 
     // Drain remaining records without holding lock during vault operations
     {
@@ -714,8 +715,15 @@ void ImportQueue::mark_task_imported(uint64_t task_id)
 int ImportQueue::drain(double dt)
 {
     const platform::PerfScope perf("import.drain", 4.0);
-    (void)poll_save();
-    if (saving() || !v_ || !lane_ || lane_failed() || exclusive_) return 0;
+    (void)save_.poll();
+    if (save_.running() || !v_ || !lane_ || exclusive_) return 0;
+    {
+        std::lock_guard lock(mu_);
+        const bool was_paused = save_paused_;
+        save_paused_ = lane_failed();
+        if (save_paused_) return 0;
+        if (was_paused) worker_cv_.notify_one();
+    }
     // Bound attachment work by both count and elapsed time. Pop only one record
     // at a time so unprocessed FIFO work remains visible to busy()/tag review.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4);
@@ -774,7 +782,7 @@ std::vector<std::string> DatasetTagReview::tags() const
 std::optional<DatasetTagReview> ImportQueue::take_tag_review()
 {
     std::lock_guard lock(mu_);
-    if (!v_ || saving() || exclusive_ || aborted_) return std::nullopt;
+    if (!v_ || save_.running() || exclusive_ || aborted_) return std::nullopt;
     for (auto it = pending_tags_.begin(); it != pending_tags_.end(); ++it) {
         const auto task = std::ranges::find(tasks_, it->task_id, &Task::id);
         if (task != tasks_.end() && !task->finished()) continue;
@@ -790,7 +798,7 @@ std::optional<DatasetTagReview> ImportQueue::take_tag_review()
 
 bool ImportQueue::apply_tag_review(const DatasetTagReview& pending, const ImportTagReview& review)
 {
-    if (!v_ || saving() || !v_->is_unlocked() || aborted_) return false;
+    if (!v_ || save_.running() || !v_->is_unlocked() || aborted_) return false;
     for (const auto& assignment : pending.assignments) {
         const auto it = std::ranges::find_if(review.rows(), [&](const auto& row) {
             return tag_ci_equal(row.source, assignment.tag);
@@ -808,8 +816,11 @@ bool ImportQueue::apply_tag_review(const DatasetTagReview& pending, const Import
 bool ImportQueue::busy() const
 {
     std::lock_guard lock(mu_);
-    if (saving() || (lane_ && !lane_->idle())) return true;
-    // Busy only if there are unfinished tasks or pending records
+    if (save_.running() || (lane_ && !lane_->idle())) return true;
+    // Protect unsaved edits from idle auto-lock and use the explicit-lock warning,
+    // even when a synchronous tag edit failed without any import tasks.
+    if (lane_failed()) return true;
+    // Otherwise busy if there are unfinished tasks or pending records
     for (const auto& t : tasks_) {
         if (!t.finished()) {
             return true;
@@ -818,11 +829,31 @@ bool ImportQueue::busy() const
     return !records_.empty();
 }
 
+std::string ImportQueue::save_error() const
+{
+    if (const auto detail = lane_ ? lane_->error_message() : std::string{}; !detail.empty())
+        return detail;
+    return save_.failed_ ? "metadata save worker failed; see error.log" : std::string{};
+}
+
+bool ImportQueue::can_retry_save() const
+{
+    return lane_ && !save_.running() && !exclusive_ &&
+           (lane_->can_retry() || (save_.failed_ && !lane_->failed()));
+}
+
+bool ImportQueue::retry_save()
+{
+    if (!v_ || aborted_ || !can_retry_save()) return false;
+    request_save(true);
+    return save_.running();  // Completion is observed by save_.poll(), never block the UI.
+}
+
 bool ImportQueue::lane_failed() const
 {
     if (!lane_)
         return false;
-    return save_failed_ || lane_->failed();
+    return save_.failed_ || lane_->failed();
 }
 
 std::vector<ImportTaskInfo> ImportQueue::snapshot() const
@@ -870,9 +901,10 @@ std::string ImportQueue::footer_summary() const
 
     std::string error_msg;
     if (lane_ && lane_->failed()) {
-        error_msg = "vault write error";
+        error_msg = "Changes not saved: " + save_error();
     }
 
+    if (!lane_failed() && save_.running()) return "Saving imported files...";
     return footer_import_summary(infos, lane_failed(), error_msg);
 }
 
@@ -881,7 +913,7 @@ bool ImportQueue::has_available_work() const
 {
     using enum ImportTaskState;
     const bool stop = worker_stop_.load();
-    const bool excl = exclusive_.load();
+    const bool excl = exclusive_.load() || save_paused_;
 
     // Check for queued/running work
     for (const auto& t : tasks_) {
@@ -1423,56 +1455,79 @@ bool ImportQueue::post_record(StagedRecord record,
     return true;
 }
 
-void ImportQueue::request_save()
+void ImportQueue::request_save(bool retry)
 {
-    if (!lane_ || saving() || lane_failed()) return;
+    if (!lane_ || save_.running() || (retry ? !can_retry_save() : lane_failed())) return;
     if (!vault::vault_uses_directory_storage(*v_)) {
         (void)lane_->enqueue_snapshot();
         return;
     }
-    // Unlike legacy serialization this transfers tree ownership until poll_save.
-    // v3's session mutex serializes object publication with metadata sync.
-    save_.done.store(false);
-    save_.succeeded = false;
+    save_.start(*lane_, retry);
+}
+
+void ImportSaveJob::start(vault::CommitLane& lane, bool retry)
+{
+    lane_ = &lane;
+    // Copy secure metadata on the tree-owning thread. The worker must never
+    // borrow the live tree: the user can keep browsing and editing it.
+    done_.store(false);
+    succeeded_ = false;
+    worker_error_ = false;
     try {
-        if (test_save_launch_hook_) test_save_launch_hook_();
-        save_.worker = std::jthread(&ImportQueue::run_save_worker, this);
+        snapshot_ = lane_->prepare_directory_snapshot(retry);
+        if (!snapshot_) {
+            failed_ = true;
+            return;
+        }
+        if (test_launch_hook_) test_launch_hook_();
+        worker_ = std::jthread(&ImportSaveJob::run, this);
     } catch (const std::bad_alloc&) {
-        save_failed_ = true;
+        if (snapshot_) lane_->cancel_directory_snapshot();
+        snapshot_.reset();
+        failed_ = true;
         platform::log_error("Import", "not enough memory to start metadata save worker");
     } catch (const std::system_error&) {
-        save_failed_ = true;
+        if (snapshot_) lane_->cancel_directory_snapshot();
+        snapshot_.reset();
+        failed_ = true;
         platform::log_error("Import", "could not start metadata save worker");
     }
 }
 
-void ImportQueue::run_save_worker()
+void ImportSaveJob::run()
 {
     const platform::PerfScope perf("import.save", 0.0);
     try {
-        save_.succeeded = lane_->enqueue_snapshot();
+        succeeded_ = lane_->commit_directory_snapshot(*snapshot_);
     } catch (const std::bad_alloc&) {
+        worker_error_ = true;
         platform::log_error("Import", "metadata save ran out of memory");
     } catch (const std::length_error&) {
+        worker_error_ = true;
         platform::log_error("Import", "metadata save exceeded a container size limit");
     } catch (const std::system_error&) {
+        worker_error_ = true;
         platform::log_error("Import", "metadata save encountered a system error");
     }
-    save_.done.store(true);
+    lane_->cancel_directory_snapshot();
+    done_.store(true);
 }
 
-bool ImportQueue::poll_save()
+bool ImportSaveJob::poll()
 {
-    if (!saving() || !save_.done.load()) return false;
-    wait_for_save();
+    if (!running() || !done_.load()) return false;
+    wait();
     return true;
 }
 
-void ImportQueue::wait_for_save()
+void ImportSaveJob::wait()
 {
-    if (!saving()) return;
-    save_.worker.join();
-    save_failed_ = !save_.succeeded;
+    if (!running()) return;
+    worker_.join();
+    snapshot_.reset();
+    // A newer synchronous edit may already have saved the live tree after the
+    // snapshot completed. Do not revive its obsolete database failure.
+    failed_ = worker_error_ || (!succeeded_ && lane_->failed());
 }
 
 void ImportQueue::maybe_end_batch()
@@ -1492,7 +1547,7 @@ void ImportQueue::maybe_end_batch()
     }
     // No blocking flush or thread launch while holding the queue mutex.
     // A policy save started above already covers this final attachment batch.
-    if (!saving()) request_save();
+    if (!save_.running()) request_save();
     policy_.reset();
 }
 
@@ -1535,7 +1590,7 @@ void test_only_drop_without_flush(ImportQueue& q)
         q.worker_.join();
     }
 
-    q.wait_for_save();
+    q.save_.wait();
 
     // Apply remaining records to the vault (same as abort_and_flush)
     {

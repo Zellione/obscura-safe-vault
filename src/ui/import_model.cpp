@@ -112,8 +112,9 @@ std::string footer_import_summary(const std::vector<ImportTaskInfo>& tasks,
     }
 }
 
-std::string import_lock_confirm_text(int pending_tasks)
+std::string import_lock_confirm_text(int pending_tasks, bool save_failed)
 {
+    if (save_failed) return "Saving failed. Unsaved changes will be lost.";
     if (pending_tasks == 1) {
         return "1 import pending — finish current file, discard the rest, and lock?";
     } else {

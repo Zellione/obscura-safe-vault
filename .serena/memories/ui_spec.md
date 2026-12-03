@@ -635,9 +635,16 @@ collections, and advanced search. Overlapping selections export once. Existing
 names are suffixed, never merged/overwritten. Progress counts files and folders
 as items; Esc keeps completed output and stops between entries.
 
+## Save failure recovery
+Imports shows the metadata failure reason, operation, DB/OS codes and attempt count.
+Recoverable directory failures offer R (Retry save) and advise keeping the vault open;
+the gallery import footer also reports unsaved changes, including failed tag edits.
+Retries save the live snapshot and resume pending imports. Busy/locked transactions
+retry automatically up to three times; other failures require intervention.
+
 Import status rows expose discovery, extraction/reading, and processing phases.
-V3 metadata saves show an animated indeterminate modal; navigation waits for the
-durable save and no cancellation hint is offered during this non-cancellable step.
+V3 metadata saves show footer progress while the gallery remains browsable. The save
+itself is non-cancellable; lock/exit joins it before vault/key teardown.
 
 Bulk rename: select tiles then Shift+R. Tab switches regex/replacement; Enter
 previews then applies. F3 preserves media extension (on), F4 recursion (off), F5
@@ -651,3 +658,7 @@ definition deletion. Tab switches name/members, semicolons separate members
 (backslash escaping), F5 previews affected applications and effective changes,
 Enter confirms, Esc backs out. Definition edits affect all applications. Existing
 manual tags and other bundle/ancestor contributions survive bundle removal.
+
+Import snapshot saves display progress in the footer, with no recurring blocking modal.
+The gallery remains browsable; applied import records refresh it before durability
+completes. Saving a later edit may wait for an older snapshot to finish.

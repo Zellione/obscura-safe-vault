@@ -148,7 +148,8 @@ Import infrastructure: archive handling, plan building, vault population, import
   The producer queue caps at 256 records; cancellation/shutdown wake blocked producers.
   `maybe_end_batch()` saves once per busy-to-idle transition, ignoring finished history;
   enqueue re-arms the latch and a new empty session does not save. V3 saves run in
-  `save_`, transferring tree ownership until `poll_save()`/`wait_for_save()` joins.
+  `save_` against a private secure metadata snapshot; the live tree stays on the UI
+  thread. `ImportSaveJob::poll()`/`ImportSaveJob::wait()` join before releasing the snapshot.
   No queue mutex is held across snapshot/disk I/O. Legacy snapshots retain their lane.
   **Phase 51:** `enqueue_folder(vault, folder_path, dest_gallery_path, progress)` enqueues an ImportTaskKind::Folder,
   mirroring `enqueue_files`. Multiple folder picks create multiple tasks (one per folder).
@@ -194,8 +195,8 @@ Import infrastructure: archive handling, plan building, vault population, import
 - `process_folder_task(Vault, task, sink, progress)` — mirror of `process_archive_task`, executes an
   ImportTaskKind::Folder: `scan_folder(task.source)` -> archive-style ZipEntry list -> `build_zip_plan` -> stage each
   file (decrypt-to-memory, no temp file) -> attach gallery tree. Bytes read into mlock'd SecureBytes.
-  Producers never attach to the tree. Main-thread drain attaches; the exclusive v3
-  save task owns metadata until joined. App gates all screen tree access during saves.
+  Producers never attach to the tree. Main-thread drain attaches; the v3 save job
+  owns an immutable snapshot, keeping the live tree available while saving.
 
 ## Import tag review
 
@@ -225,3 +226,33 @@ Picker encryption probes use complete ordered volume sets and open the existing
 masked password dialog for encrypted 7z/RAR (including hidden names). Passwords
 move under the queue mutex into worker-local SecureBytes and are wiped after use;
 the UI field clears after enqueue. Missing/wrong root passwords fail visibly.
+
+## Save recovery
+`ImportQueue::drain` pauses attachment when the commit lane reports failure and holds
+pending records. `save_paused_` prevents starting further worker tasks; an in-flight
+task may finish staging. `save_error`, `can_retry_save`, and `retry_save` expose directory
+metadata diagnostics and manual recovery, including failed synchronous tag edits.
+The Imports screen offers R to retry safe saves and displays reason/operation/codes;
+the footer reports unsaved changes. A successful retry resumes the queue. Closing or
+locking still discards unsaved metadata; keep the vault open for recovery.
+
+Save failures count as queue busy, suppressing idle auto-lock and triggering the existing
+explicit-lock confirmation even for tag-only edits. Confirmed lock/exit still discards them.
+
+Manual retry launches the same asynchronous save worker and is completed by ImportSaveJob::poll;
+the worker owns a private snapshot while the UI retains the live tree. Save-launch failures also
+expose retry. Tag APIs that restore old values on failure require reapplying the edit.
+
+Import saves now use `CommitLane::prepare_directory_snapshot` to clone secure metadata
+on the main thread, then `commit_directory_snapshot` off-thread. The worker no longer
+borrows the live tree. `save_job().running()` reports persistence work, not exclusive tree ownership;
+rendering/navigation/input continue, and applied records refresh screens immediately.
+The footer shows save progress; there is no full-screen save modal. Later synchronous
+commits wait for the lane reservation before writing newer metadata. Failed launches
+cancel the reservation. `ImportSaveJob::wait` distinguishes worker exceptions from a snapshot
+failure already superseded by a successful synchronous save.
+
+`ImportSaveJob` (declared in `import_queue.h`, implemented in `import_queue.cpp`)
+owns snapshot creation, worker lifetime, completion, launch-failure injection and
+worker failure state. `ImportQueue::save_job()` exposes running/poll/wait to App
+and the status screen; the queue retains batching and retry policy.

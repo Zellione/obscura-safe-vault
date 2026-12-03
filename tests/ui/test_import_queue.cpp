@@ -1,4 +1,6 @@
+#include <sqlite3.h>
 #include "test_framework.h"
+#include "vault/v3_db.h"
 
 #include "ui/import_queue.h"
 #include "ui/import_queue_test_helpers.h"
@@ -1256,11 +1258,11 @@ TEST(import_queue_folder_drain_is_bounded_and_final_save_is_tracked)
     CHECK(first > 0);
     CHECK(first <= 32);
     CHECK(queue.busy());
-    bool saw_save = queue.saving();
+    bool saw_save = queue.save_job().running();
     while (queue.busy()) {
         REQUIRE(std::chrono::steady_clock::now() < deadline);
         CHECK(queue.drain(0.001) <= 32);
-        saw_save = saw_save || queue.saving();
+        saw_save = saw_save || queue.save_job().running();
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     CHECK(saw_save);
@@ -1322,7 +1324,7 @@ TEST(import_queue_small_batches_are_durable_without_shutdown_flush)
     ui::ImportQueue queue;
     queue.begin_session(v, lane);
     CHECK_EQ(queue.drain(0.001), 0);
-    CHECK(!queue.saving()); // Opening a vault is not an edit.
+    CHECK(!queue.save_job().running());  // Opening a vault is not an edit.
     for (const auto* dest : {"first", "second"}) {
         (void)queue.enqueue_files({input}, dest);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -1331,7 +1333,8 @@ TEST(import_queue_small_batches_are_durable_without_shutdown_flush)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         CHECK_EQ(queue.drain(0.001), 1);
-        CHECK(queue.saving());
+        CHECK(queue.save_job().running());
+        CHECK(queue.footer_summary().find("Saving imported files") != std::string::npos);
         REQUIRE(drain_until_idle(queue));
     }
     test_only_drop_without_flush(queue);
@@ -1350,12 +1353,12 @@ namespace ui {
 struct ImportQueueTestAccess {
     static void fail_save_launch(ImportQueue& queue, bool allocation)
     {
-        queue.test_save_launch_hook_ = [allocation] {
+        queue.save_.test_launch_hook_ = [allocation] {
             if (allocation) throw std::bad_alloc{};
             throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
         };
         queue.request_save();
-        queue.test_save_launch_hook_ = {};
+        queue.save_.test_launch_hook_ = {};
     }
 };
 }
@@ -1374,8 +1377,8 @@ TEST(import_queue_save_launch_failure_is_reported_without_transferring_ownership
         queue.begin_session(v, lane);
         ui::ImportQueueTestAccess::fail_save_launch(queue, allocation);
         CHECK(queue.lane_failed());
-        CHECK(!queue.saving());
-        CHECK(!queue.poll_save());
+        CHECK(!queue.save_job().running());
+        CHECK(!queue.save_job().poll());
         CHECK_EQ(queue.drain(0.01), 0);
         queue.end_session();
     }
@@ -1429,5 +1432,46 @@ TEST(import_queue_concurrent_enqueue_and_idle_transitions_preserve_final_save)
     for (int i = 0; i < count; ++i)
         REQUIRE(reopened.resolve_node("batch-" + std::to_string(i) + "/image.jpg"));
     reopened.lock();
+    ziptest::cleanup_dir(dir);
+}
+
+TEST(import_queue_directory_save_failure_pauses_and_retries)
+{
+    const auto dir = ziptest::fresh_dir("queue_retry");
+    const auto path = dir / "vault.osv";
+    vault::Vault v;
+    REQUIRE(vaulttest::make_directory_vault(v, path));
+    vault::CommitLane lane;
+    lane.start(v);
+    v.set_commit_router(&lane);
+    ui::ImportQueue queue;
+    queue.begin_session(v, lane);
+    vault::v3::inject_metadata_failure_for_test(SQLITE_FULL, 1, true);
+    CHECK(v.add_tag("", "unsaved-tag") == vault::VaultResult::IoError);
+    REQUIRE(queue.lane_failed());
+    CHECK(queue.busy());  // Includes tag-only failures: suppress idle auto-lock.
+    CHECK_EQ(queue.drain(1), 0);
+    const auto bytes = ziptest::fake_jpeg(73);
+    const auto input = dir / "original.jpg";
+    std::ofstream(input, std::ios::binary)
+        .write(reinterpret_cast<const char*>(bytes.data()),
+               static_cast<std::streamsize>(bytes.size()));
+    (void)queue.enqueue_files({input}, "photos");
+    CHECK_EQ(queue.drain(1), 0);
+    CHECK(queue.save_error().find("disk full") != std::string::npos);
+    CHECK(queue.footer_summary().find("Changes not saved") != std::string::npos);
+    REQUIRE(queue.can_retry_save());
+    REQUIRE(queue.retry_save());
+    REQUIRE(drain_until_idle(queue));
+    CHECK(v.resolve_node("")->tags.empty());  // Failed tag edits roll back in the current API.
+    REQUIRE(v.add_tag("", "unsaved-tag") == vault::VaultResult::Ok);
+    queue.end_session();
+    REQUIRE(lane.flush());
+    lane.stop();
+    v.lock();
+    REQUIRE(ziptest::open_vault(path, v));
+    REQUIRE(v.resolve_node("photos/original.jpg"));
+    CHECK_EQ(v.resolve_node("")->tags.size(), size_t{1});
+    v.lock();
     ziptest::cleanup_dir(dir);
 }

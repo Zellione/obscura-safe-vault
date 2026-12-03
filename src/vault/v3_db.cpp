@@ -10,17 +10,31 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <fcntl.h>
 #include <format>
 #include <limits>
 #include <string>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 
 namespace vault::v3 {
 using enum DbStatus;
 namespace {
+
+struct MetadataFault {
+    int code = 0;
+    int count = 0;
+    bool at_commit = false;
+};
+
+MetadataFault& metadata_fault() noexcept
+{
+    static thread_local MetadataFault fault;
+    return fault;
+}
 
 class Statement {
 public:
@@ -45,6 +59,7 @@ private:
 
 DbStatus map_status(int code) noexcept
 {
+    if (code == SQLITE_IOERR_CORRUPTFS) return WrongKeyOrCorrupt;
     switch (code & 0xff) {
     case SQLITE_OK:
     case SQLITE_DONE:
@@ -67,6 +82,29 @@ DbStatus map_status(int code) noexcept
 DbStatus exec(sqlite3* db, std::string_view sql) noexcept
 {
     return map_status(sqlite3_exec(db, std::string{sql}.c_str(), nullptr, nullptr, nullptr));
+}
+
+// RESTRICT is immediate even for a deferred foreign key. A single unordered
+// DELETE can try a parent before its obsolete children (SQLITE_CONSTRAINT_TRIGGER).
+// Delete leaves in batches, preserving all constraints and transaction rollback.
+DbStatus delete_absent_nodes(sqlite3* db) noexcept
+{
+    while (true) {
+        if (const auto status = exec(
+                db, "DELETE FROM nodes WHERE node_id NOT IN (SELECT node_id FROM osv_live_nodes) "
+                    "AND NOT EXISTS (SELECT 1 FROM nodes AS child WHERE "
+                    "child.parent_id=nodes.node_id)");
+            status != Ok)
+            return status;
+        if (sqlite3_changes(db) == 0) break;
+    }
+    Statement remaining{
+        db,
+        "SELECT 1 FROM nodes WHERE node_id NOT IN (SELECT node_id FROM osv_live_nodes) LIMIT 1"};
+    if (!remaining.get()) return map_status(sqlite3_extended_errcode(db));
+    const int result = sqlite3_step(remaining.get());
+    // Cycles or live references must fail closed, never silently keep stale nodes.
+    return result == SQLITE_ROW ? Constraint : map_status(result);
 }
 
 bool id_valid(const Id& id) noexcept
@@ -593,12 +631,15 @@ Database::~Database()
     if (handle_ != nullptr) sqlite3_close(handle_);
 }
 
-Database::Database(Database&& other) noexcept : handle_(std::exchange(other.handle_, nullptr)) {}
+Database::Database(Database&& other) noexcept
+    : commit_diagnostic_(other.commit_diagnostic_), handle_(std::exchange(other.handle_, nullptr))
+{}
 
 Database& Database::operator=(Database&& other) noexcept
 {
     if (this != &other) {
         if (handle_ != nullptr) sqlite3_close(handle_);
+        commit_diagnostic_ = other.commit_diagnostic_;
         handle_ = std::exchange(other.handle_, nullptr);
     }
     return *this;
@@ -910,21 +951,103 @@ DbStatus Database::commit_conversion_batch(std::span<const ConversionEntry> entr
     return status;
 }
 
-DbStatus Database::sync_metadata(const IndexNode& root,          // NOSONAR cpp:S3776
-                                 const VaultSettings& settings,  // NOSONAR cpp:S3776
-                                 std::span<const SavedSearch> searches,
-                                 std::span<const ObjectRecord> staged_objects) noexcept
+void inject_metadata_failure_for_test(int code, int count, bool at_commit) noexcept
 {
-    if (!handle_ || !id_valid(root.node_id) || !root.is_gallery()) return InvalidArgument;
+    metadata_fault().code = code;
+    metadata_fault().count = count;
+    metadata_fault().at_commit = at_commit;
+}
+
+std::string commit_error_message(const CommitDiagnostic& diagnostic)
+{
+    std::string_view reason = "storage I/O failure";
+    switch (diagnostic.status) {
+    case Ok:
+        return {};
+    case Busy:
+        reason = "database busy/locked";
+        break;
+    case DiskFull:
+        reason = "disk full";
+        break;
+    case Constraint:
+        reason = "metadata constraint rejected";
+        break;
+    case InvalidArgument:
+        reason = "invalid metadata";
+        break;
+    case WrongKeyOrCorrupt:
+        reason = "database authentication/corruption failure";
+        break;
+    case UnsupportedVersion:
+        reason = "unsupported database version";
+        break;
+    case IoError:
+        break;
+    }
+    return std::format("{} ({}; db={}; os={}; attempts={})", reason, diagnostic.operation,
+                       diagnostic.sqlite_code, diagnostic.system_code, diagnostic.attempts);
+}
+
+DbStatus Database::sync_metadata(const IndexNode& root, const VaultSettings& settings,
+                                 std::span<const SavedSearch> searches,
+                                 std::span<const ObjectRecord> objects) noexcept
+{
+    // Bound UI blocking: three transaction attempts, each with a short SQLite
+    // busy wait. Retry only after rollback restored autocommit, never on I/O,
+    // corruption, full disks, or invalid user metadata.
+    if (commit_diagnostic_.status != Ok && !commit_diagnostic_.retry_safe)
+        return commit_diagnostic_.status;
+    if (handle_) sqlite3_busy_timeout(handle_, 100);
+    for (int attempt = 1; attempt <= 3; ++attempt) {
+        commit_diagnostic_ = {};
+        const auto status = sync_metadata_once(root, settings, searches, objects);
+        commit_diagnostic_.attempts = attempt;
+        if (status != Busy || !commit_diagnostic_.retry_safe || attempt == 3) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(25 * attempt));
+    }
+    if (handle_) sqlite3_busy_timeout(handle_, 5000);
+    return commit_diagnostic_.status;
+}
+
+DbStatus Database::sync_metadata_once(const IndexNode& root,          // NOSONAR cpp:S3776
+                                      const VaultSettings& settings,  // NOSONAR cpp:S3776
+                                      std::span<const SavedSearch> searches,
+                                      std::span<const ObjectRecord> staged_objects) noexcept
+{
+    const char* operation = "begin";
+    const auto failure = [&](DbStatus status, int injected = 0) {
+        // Capture before ROLLBACK/statement cleanup overwrites SQLite's error.
+        const int database_code = handle_ ? sqlite3_extended_errcode(handle_) : 0;
+        const int code = injected ? injected : database_code;
+        commit_diagnostic_ = {status,
+                              operation,
+                              code == SQLITE_OK || code == SQLITE_DONE || code == SQLITE_ROW ? 0
+                                                                                             : code,
+                              (handle_ && !injected && (status == IoError || status == DiskFull))
+                                  ? sqlite3_system_errno(handle_)
+                                  : 0,
+                              0,
+                              false};
+        bool restored = handle_ != nullptr;
+        if (handle_ && !sqlite3_get_autocommit(handle_)) restored = exec(handle_, "ROLLBACK") == Ok;
+        commit_diagnostic_.retry_safe = restored && sqlite3_get_autocommit(handle_) &&
+                                        status != WrongKeyOrCorrupt && status != UnsupportedVersion;
+        return status;
+    };
+    if (!handle_ || !id_valid(root.node_id) || !root.is_gallery()) return failure(InvalidArgument);
+    if (metadata_fault().count > 0 && !metadata_fault().at_commit) {
+        --metadata_fault().count;
+        return failure(map_status(metadata_fault().code), metadata_fault().code);
+    }
     auto status = exec(handle_, "BEGIN IMMEDIATE");
-    if (status != Ok) return status;
-    const auto rollback = [&] { (void)exec(handle_, "ROLLBACK"); };
+    if (status != Ok) return failure(status);
     const auto prior_settings = this->settings();
     if (prior_settings.status != Ok) {
-        rollback();
-        return prior_settings.status;
+        return failure(prior_settings.status);
     }
     const uint64_t next_generation = prior_settings.value.app_generation + 1;
+    operation = "nodes";
     status = exec(handle_, "CREATE TEMP TABLE IF NOT EXISTS osv_live_nodes("
                            "node_id BLOB PRIMARY KEY CHECK(length(node_id)=16)) WITHOUT ROWID");
     if (status == Ok) status = exec(handle_, "DELETE FROM osv_live_nodes");
@@ -933,6 +1056,7 @@ DbStatus Database::sync_metadata(const IndexNode& root,          // NOSONAR cpp:
     if (status == Ok)
         status = exec(handle_, "UPDATE nodes SET sibling_order=sibling_order+2000000");
 
+    if (status != Ok) return failure(status);
     // Free the sibling-name namespace in the same transaction, too. BLOB
     // node IDs compare distinctly from every TEXT display name, including
     // hostile text containing NUL. They are unique, meet the byte-length
@@ -946,9 +1070,11 @@ DbStatus Database::sync_metadata(const IndexNode& root,          // NOSONAR cpp:
     }
     if (status == Ok) status = exec(handle_, "UPDATE nodes SET display_name=node_id");
 
+    if (status != Ok) return failure(status);
     Statement live{handle_, "INSERT INTO osv_live_nodes(node_id) VALUES(?)"};
+    if (!live.get()) return failure(map_status(sqlite3_extended_errcode(handle_)));
     Statement upsert{handle_, NODE_UPSERT_SQL};
-    if (status == Ok && (!live.get() || !upsert.get())) status = IoError;
+    if (!upsert.get()) return failure(map_status(sqlite3_extended_errcode(handle_)));
     if (MetadataNodeWriter node_writer{live, upsert};
         status == Ok && !node_writer.store(root, nullptr, 0)) {
         status = map_status(sqlite3_extended_errcode(handle_));
@@ -960,32 +1086,40 @@ DbStatus Database::sync_metadata(const IndexNode& root,          // NOSONAR cpp:
         status =
             exec(handle_,
                  "DELETE FROM objects WHERE node_id NOT IN (SELECT node_id FROM osv_live_nodes)");
-    if (status == Ok)
-        status = exec(
-            handle_, "DELETE FROM nodes WHERE node_id NOT IN (SELECT node_id FROM osv_live_nodes)");
+    if (status == Ok) {
+        operation = "remove nodes";
+        status = delete_absent_nodes(handle_);
+    }
+    if (status == Ok) operation = "objects";
+    if (status != Ok) return failure(status);
     Statement staged_owner_is_live{handle_, "SELECT 1 FROM osv_live_nodes WHERE node_id=?"};
-    if (status == Ok && !staged_owner_is_live.get()) status = IoError;
+    if (status == Ok && !staged_owner_is_live.get())
+        status = map_status(sqlite3_extended_errcode(handle_));
     for (const auto& object : staged_objects) {  // NOSONAR cpp:S924 -- fail-fast transaction loop
         if (status != Ok) break;
         sqlite3_reset(staged_owner_is_live.get());
         sqlite3_clear_bindings(staged_owner_is_live.get());
         bind_id(staged_owner_is_live.get(), 1, object.node_id);
-        if (sqlite3_step(staged_owner_is_live.get()) != SQLITE_ROW) continue;
+        const int owner_result = sqlite3_step(staged_owner_is_live.get());
+        if (owner_result == SQLITE_DONE) continue;
+        if (owner_result != SQLITE_ROW) return failure(map_status(owner_result));
         Statement erase{handle_, "DELETE FROM objects WHERE node_id=? AND role=?"};
         if (!erase.get()) {
-            status = IoError;
+            status = map_status(sqlite3_extended_errcode(handle_));
             break;
         }
         bind_id(erase.get(), 1, object.node_id);
         sqlite3_bind_int(erase.get(), 2, static_cast<int>(std::to_underlying(object.role)));
         status = map_status(sqlite3_step(erase.get()));
-        if (status == Ok) {
-            ObjectRecord committed = object;
-            committed.creation_generation = next_generation;
-            status = insert_object(committed);
-        }
+        if (status != Ok) return failure(status);
+        ObjectRecord committed = object;
+        committed.creation_generation = next_generation;
+        status = insert_object(committed);
+        if (status != Ok) return failure(status);
     }
 
+    if (status != Ok) return failure(status);
+    operation = "tags";
     // Rebuild the bounded metadata joins inside the same transaction. Object
     // rows are deliberately untouched for every live node.
     for (const char* sql :
@@ -995,6 +1129,7 @@ DbStatus Database::sync_metadata(const IndexNode& root,          // NOSONAR cpp:
           "DELETE FROM saved_searches"})
         if (status == Ok) status = exec(handle_, sql);
 
+    if (status != Ok) return failure(status);
     const auto ci_equal = [](std::string_view a, std::string_view b) {
         return a.size() == b.size() &&
                std::ranges::equal(a, b, [](unsigned char x, unsigned char y) {
@@ -1026,10 +1161,10 @@ DbStatus Database::sync_metadata(const IndexNode& root,          // NOSONAR cpp:
         register_tag(item.tag.view());
     for (const auto& item : settings.tag_field_values)
         register_tag(item.tag.view());
-    if (status == Ok) {
-        for (size_t i = 0; i < tags.size() && status == Ok; ++i)  // NOSONAR cpp:S886
-            status = add_tag(static_cast<int64_t>(i + 1), tags[i].view(), tags[i].view());
-    }
+    if (status != Ok) return failure(status);
+    for (size_t i = 0; i < tags.size() && status == Ok; ++i)  // NOSONAR cpp:S886
+        status = add_tag(static_cast<int64_t>(i + 1), tags[i].view(), tags[i].view());
+    if (status != Ok) return failure(status);
     const auto tag_id = [&](std::string_view value) {  // NOSONAR cpp:S3574
         const auto it = std::ranges::find_if(
             tags, [&](const auto& tag) { return ci_equal(tag.view(), value); });
@@ -1041,131 +1176,137 @@ DbStatus Database::sync_metadata(const IndexNode& root,          // NOSONAR cpp:
         for (const auto& child : node.children)
             assign_tags(child);
     };
-    if (status == Ok) assign_tags(root);
-    if (status == Ok) status = write_bundles(root, settings);
-    if (status == Ok) {
-        for (size_t i = 0; i < settings.categories.size() && status == Ok; ++i) {
-            const auto& category = settings.categories[i];
-            Statement insert{
-                handle_,
-                "INSERT INTO tag_categories(category_id,display_name,swatch) VALUES(?,?,?)"};
-            if (!insert.get()) {
-                status = IoError;
+    assign_tags(root);
+    if (status != Ok) return failure(status);
+    operation = "tag bundles";
+    status = write_bundles(root, settings);
+    if (status != Ok) return failure(status);
+    operation = "categories";
+    for (size_t i = 0; i < settings.categories.size() && status == Ok; ++i) {
+        const auto& category = settings.categories[i];
+        Statement insert{
+            handle_, "INSERT INTO tag_categories(category_id,display_name,swatch) VALUES(?,?,?)"};
+        if (!insert.get()) {
+            status = map_status(sqlite3_extended_errcode(handle_));
+            break;
+        }
+        const auto category_id = static_cast<int64_t>(i + 1);
+        sqlite3_bind_int64(insert.get(), 1, category_id);
+        sqlite3_bind_text(insert.get(), 2, category.name.view().data(),
+                          static_cast<int>(category.name.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_int(insert.get(), 3, category.swatch);
+        status = map_status(sqlite3_step(insert.get()));
+        for (size_t field_index = 0; field_index < category.fields.size() && status == Ok;
+             ++field_index) {
+            Statement field{handle_,
+                            "INSERT INTO category_fields(category_id,field_order,display_name) "
+                            "VALUES(?,?,?)"};
+            if (!field.get()) {  // NOSONAR cpp:S134 -- bounded category/field hierarchy
+                status = map_status(sqlite3_extended_errcode(handle_));
                 break;
             }
-            const auto category_id = static_cast<int64_t>(i + 1);
-            sqlite3_bind_int64(insert.get(), 1, category_id);
-            sqlite3_bind_text(insert.get(), 2, category.name.view().data(),
-                              static_cast<int>(category.name.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_int(insert.get(), 3, category.swatch);
-            status = map_status(sqlite3_step(insert.get()));
-            for (size_t field_index = 0; field_index < category.fields.size() && status == Ok;
-                 ++field_index) {
-                Statement field{handle_,
-                                "INSERT INTO category_fields(category_id,field_order,display_name) "
-                                "VALUES(?,?,?)"};
-                if (!field.get()) {  // NOSONAR cpp:S134 -- bounded category/field hierarchy
-                    status = IoError;
-                    break;
-                }
-                sqlite3_bind_int64(field.get(), 1, category_id);
-                sqlite3_bind_int64(field.get(), 2, static_cast<sqlite3_int64>(field_index));
-                sqlite3_bind_text(field.get(), 3, category.fields[field_index].view().data(),
-                                  static_cast<int>(category.fields[field_index].size()),
-                                  SQLITE_TRANSIENT);
-                status = map_status(sqlite3_step(field.get()));
-            }
+            sqlite3_bind_int64(field.get(), 1, category_id);
+            sqlite3_bind_int64(field.get(), 2, static_cast<sqlite3_int64>(field_index));
+            sqlite3_bind_text(field.get(), 3, category.fields[field_index].view().data(),
+                              static_cast<int>(category.fields[field_index].size()),
+                              SQLITE_TRANSIENT);
+            status = map_status(sqlite3_step(field.get()));
         }
     }
-    if (status == Ok) {
-        for (size_t i = 0; i < settings.tag_descriptions.size() && status == Ok; ++i) {
-            const auto& description = settings.tag_descriptions[i];
-            status = set_tag_description(tag_id(description.tag.view()), description.text.view());
-            Statement update{
-                handle_,
-                "UPDATE tag_descriptions SET display_tag=?,description_order=? WHERE tag_id=?"};
-            if (!update.get()) {
-                status = IoError;
-                break;
-            }
-            sqlite3_bind_text(update.get(), 1, description.tag.view().data(),
-                              static_cast<int>(description.tag.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_int64(update.get(), 2, static_cast<int64_t>(i));
-            sqlite3_bind_int64(update.get(), 3, tag_id(description.tag.view()));
-            if (status == Ok) status = map_status(sqlite3_step(update.get()));
+    if (status != Ok) return failure(status);
+    operation = "tag descriptions";
+    for (size_t i = 0; i < settings.tag_descriptions.size() && status == Ok; ++i) {
+        const auto& description = settings.tag_descriptions[i];
+        status = set_tag_description(tag_id(description.tag.view()), description.text.view());
+        if (status != Ok) return failure(status);
+        Statement update{
+            handle_,
+            "UPDATE tag_descriptions SET display_tag=?,description_order=? WHERE tag_id=?"};
+        if (!update.get()) {
+            status = map_status(sqlite3_extended_errcode(handle_));
+            break;
         }
+        sqlite3_bind_text(update.get(), 1, description.tag.view().data(),
+                          static_cast<int>(description.tag.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_int64(update.get(), 2, static_cast<int64_t>(i));
+        sqlite3_bind_int64(update.get(), 3, tag_id(description.tag.view()));
+        status = map_status(sqlite3_step(update.get()));
     }
-    if (status == Ok) {
-        size_t value_order = 0;
-        for (const auto& value : settings.tag_field_values) {  // NOSONAR cpp:S924
-            const std::string_view tag = value.tag.view();
-            const size_t colon = tag.find(':');
-            if (colon == std::string_view::npos) {
-                status = Constraint;
-                break;
-            }
-            const std::string_view category_name = tag.substr(0, colon);
-            const auto category = std::ranges::find_if(settings.categories, [&](const auto& item) {
-                return ci_equal(item.name.view(), category_name);
-            });
-            if (category == settings.categories.end()) {
-                status = Constraint;
-                break;
-            }
-            const auto field = std::ranges::find_if(category->fields, [&](const auto& item) {
-                return ci_equal(item.view(), value.field.view());
-            });
-            if (field == category->fields.end()) {
-                status = Constraint;
-                break;
-            }
-            status = set_tag_field_value(
-                {tag_id(tag),
-                 static_cast<int64_t>(std::distance(settings.categories.begin(), category) + 1),
-                 static_cast<uint32_t>(std::distance(category->fields.begin(), field)),
-                 value.value});
-            if (status != Ok) break;
-            Statement update{
-                handle_, "UPDATE tag_field_values SET display_tag=?,display_field=?,value_order=? "
+    if (status != Ok) return failure(status);
+    operation = "tag fields";
+    size_t value_order = 0;
+    for (const auto& value : settings.tag_field_values) {  // NOSONAR cpp:S924
+        const std::string_view tag = value.tag.view();
+        const size_t colon = tag.find(':');
+        if (colon == std::string_view::npos) {
+            status = Constraint;
+            break;
+        }
+        const std::string_view category_name = tag.substr(0, colon);
+        const auto category = std::ranges::find_if(settings.categories, [&](const auto& item) {
+            return ci_equal(item.name.view(), category_name);
+        });
+        if (category == settings.categories.end()) {
+            status = Constraint;
+            break;
+        }
+        const auto field = std::ranges::find_if(category->fields, [&](const auto& item) {
+            return ci_equal(item.view(), value.field.view());
+        });
+        if (field == category->fields.end()) {
+            status = Constraint;
+            break;
+        }
+        status = set_tag_field_value(
+            {tag_id(tag),
+             static_cast<int64_t>(std::distance(settings.categories.begin(), category) + 1),
+             static_cast<uint32_t>(std::distance(category->fields.begin(), field)), value.value});
+        if (status != Ok) break;
+        Statement update{handle_,
+                         "UPDATE tag_field_values SET display_tag=?,display_field=?,value_order=? "
                          "WHERE tag_id=? AND category_id=? AND field_order=?"};
-            if (!update.get()) {
-                status = IoError;
-                break;
-            }
-            sqlite3_bind_text(update.get(), 1, value.tag.view().data(),
-                              static_cast<int>(value.tag.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_text(update.get(), 2, value.field.view().data(),
-                              static_cast<int>(value.field.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_int64(update.get(), 3, static_cast<int64_t>(value_order++));
-            sqlite3_bind_int64(update.get(), 4, tag_id(tag));
-            sqlite3_bind_int64(
-                update.get(), 5,
-                static_cast<int64_t>(std::distance(settings.categories.begin(), category) + 1));
-            sqlite3_bind_int64(
-                update.get(), 6,
-                static_cast<int64_t>(std::distance(category->fields.begin(), field)));
-            status = map_status(sqlite3_step(update.get()));
-            if (status != Ok) break;
+        if (!update.get()) {
+            status = map_status(sqlite3_extended_errcode(handle_));
+            break;
         }
+        sqlite3_bind_text(update.get(), 1, value.tag.view().data(),
+                          static_cast<int>(value.tag.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(update.get(), 2, value.field.view().data(),
+                          static_cast<int>(value.field.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_int64(update.get(), 3, static_cast<int64_t>(value_order++));
+        sqlite3_bind_int64(update.get(), 4, tag_id(tag));
+        sqlite3_bind_int64(
+            update.get(), 5,
+            static_cast<int64_t>(std::distance(settings.categories.begin(), category) + 1));
+        sqlite3_bind_int64(update.get(), 6,
+                           static_cast<int64_t>(std::distance(category->fields.begin(), field)));
+        status = map_status(sqlite3_step(update.get()));
+        if (status != Ok) break;
     }
-    if (status == Ok) {
-        SettingsRecord record;
-        record.app_generation = next_generation;
-        record.default_sort = std::to_underlying(settings.default_sort);
-        record.tiles_show_tags = settings.tiles_show_tags;
-        record.migrated_index_version = settings.migrated_index_version;
-        record.migrated_probe_caps = settings.migrated_probe_caps;
-        record.migrated_thumb_side = settings.migrated_thumb_side;
-        status = set_settings(record);
+    if (status != Ok) return failure(status);
+    operation = "settings";
+    SettingsRecord record;
+    record.app_generation = next_generation;
+    record.default_sort = std::to_underlying(settings.default_sort);
+    record.tiles_show_tags = settings.tiles_show_tags;
+    record.migrated_index_version = settings.migrated_index_version;
+    record.migrated_probe_caps = settings.migrated_probe_caps;
+    record.migrated_thumb_side = settings.migrated_thumb_side;
+    status = set_settings(record);
+    if (status != Ok) return failure(status);
+    operation = "saved searches";
+    for (size_t i = 0; i < searches.size() && status == Ok; ++i)  // NOSONAR cpp:S886
+        status =
+            add_saved_search({static_cast<int64_t>(i + 1), searches[i].name, searches[i].query});
+    if (status != Ok) return failure(status);
+    operation = "commit";
+    if (metadata_fault().count > 0 && metadata_fault().at_commit) {
+        --metadata_fault().count;
+        return failure(map_status(metadata_fault().code), metadata_fault().code);
     }
-    if (status == Ok) {
-        for (size_t i = 0; i < searches.size() && status == Ok; ++i)  // NOSONAR cpp:S886
-            status = add_saved_search(
-                {static_cast<int64_t>(i + 1), searches[i].name, searches[i].query});
-    }
-    if (status == Ok) status = exec(handle_, "COMMIT");
-    if (status != Ok) rollback();
-    return status;
+    status = exec(handle_, "COMMIT");
+    if (status != Ok) return failure(status);
+    return Ok;
 }
 
 DbResult<std::vector<NodeRecord>> Database::list_children(const Id& parent_id) const noexcept

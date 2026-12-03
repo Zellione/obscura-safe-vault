@@ -35,11 +35,42 @@ struct DatasetTagReview {
     [[nodiscard]] std::vector<std::string> tags() const;
 };
 
+// Owns one immutable metadata snapshot and its background save. Main-thread
+// callers poll or join before ending the bound CommitLane's lifetime.
+class ImportSaveJob {
+public:
+    ~ImportSaveJob()
+    {
+        wait();
+    }
+    [[nodiscard]] bool running() const noexcept
+    {
+        return worker_.joinable();
+    }
+    bool poll();
+    void wait();
+
+private:
+    friend class ImportQueue;
+    friend struct ImportQueueTestAccess;
+    void start(vault::CommitLane& lane, bool retry);
+    void run();
+
+    vault::CommitLane* lane_ = nullptr;
+    std::atomic<bool> done_{false};
+    bool succeeded_ = false;  // Read only after joining the worker.
+    bool worker_error_ = false;
+    bool failed_ = false;
+    std::unique_ptr<vault::DirectorySnapshot> snapshot_;
+    std::jthread worker_;
+    std::function<void()> test_launch_hook_;
+};
+
 // App-owned background import pipeline (Phase 50). One worker thread runs
 // tasks FIFO; per image file, decode+thumbnail runs on a small pool while
 // staging (encrypt+append) and record posting stay strictly in file order.
 // The main thread pumps drain() every frame to apply staged records to the
-// index tree (main thread except the explicit exclusive save window) and commits via the
+// index tree (main thread only) and commits immutable snapshots via the
 // App-owned CommitLane.
 class ImportQueue {
 public:
@@ -98,15 +129,14 @@ public:
     // ---- per-frame pump (main thread) ----
     // Apply staged records (ensure_gallery_path/attach_staged), advance the
     // batch policy, enqueue lane snapshots when due. Returns the number of
-    // records applied. Refresh only when saving() is false, or after poll_save()
-    // returns true; a drain can transfer tree ownership to the save worker.
+    // records applied. The save worker reads an immutable metadata snapshot;
+    // the live tree remains main-thread-owned and browsable during save_job().running().
     int drain(double dt);
-    // While true, the save worker owns the tree. The host must not read/update
-    // screens, dispatch vault actions, or lock/destroy the vault. poll_save()
-    // reacquires ownership; end_session() also joins before touching the tree.
-    [[nodiscard]] bool saving() const noexcept { return save_.worker.joinable(); }
-    bool poll_save();
-    void wait_for_save();
+    // Browsing remains available while saving; end_session() joins the job.
+    [[nodiscard]] ImportSaveJob& save_job() noexcept
+    {
+        return save_;
+    }
     // Completed tasks expose their metadata separately; media is already imported.
     [[nodiscard]] std::optional<DatasetTagReview> take_tag_review();
     [[nodiscard]] bool apply_tag_review(const DatasetTagReview& pending,
@@ -115,6 +145,9 @@ public:
     // ---- observation (main thread / render) ----
     [[nodiscard]] bool busy() const;                 // running or queued work
     [[nodiscard]] bool lane_failed() const;
+    [[nodiscard]] std::string save_error() const;
+    [[nodiscard]] bool can_retry_save() const;
+    [[nodiscard]] bool retry_save();
     [[nodiscard]] std::vector<ImportTaskInfo> snapshot() const;
     [[nodiscard]] std::string footer_summary() const;   // footer_import_summary(...)
 
@@ -183,8 +216,7 @@ private:
 
     // Internal state helpers
     void maybe_end_batch();
-    void request_save();
-    void run_save_worker();
+    void request_save(bool retry = false);
     bool post_record(StagedRecord record, const std::shared_ptr<vault::OpProgress>& progress);
     void mark_task_skipped(uint64_t task_id);
     void mark_task_imported(uint64_t task_id);
@@ -215,6 +247,7 @@ private:
     std::deque<Task> tasks_;
     uint64_t next_task_id_ = 1;
     std::atomic<bool> exclusive_{false};
+    bool save_paused_ = false;  // guarded by mu_
     std::atomic<bool> worker_stop_{false};
 
     // Phase 68 test seam; guarded by mu_. Called (copied out under lock) once
@@ -228,15 +261,7 @@ private:
 
     // Batch commit policy
     BatchCommitPolicy policy_;
-    struct SaveState {
-        std::atomic<bool> done{false};
-        bool succeeded = false; // Main thread reads only after joining worker.
-        std::jthread worker;
-    };
-    SaveState save_;
-    // Main-thread-only test seam for thread-construction resource failures.
-    std::function<void()> test_save_launch_hook_;
-    bool save_failed_ = false;
+    ImportSaveJob save_;
 
     // One final snapshot per busy-to-idle transition. Enqueue re-arms this
     // even if a tiny task completes before the next drain; completed history

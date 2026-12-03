@@ -105,6 +105,6 @@ enum class LockConfirmKey { Confirm, Cancel, Other };
 }
 // => "3 imports pending — finish current file, discard the rest, and lock?"
 //    (singular "1 import pending — …")
-[[nodiscard]] std::string import_lock_confirm_text(int pending_tasks);
+[[nodiscard]] std::string import_lock_confirm_text(int pending_tasks, bool save_failed = false);
 
 } // namespace ui

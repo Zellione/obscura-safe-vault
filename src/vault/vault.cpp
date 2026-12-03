@@ -3016,7 +3016,12 @@ bool Vault::write_header()
 
 VaultResult Vault::commit_index()
 {
-    if (v3_) return map_v3_read_status(v3_->commit_metadata(root_, settings_, saved_searches_));
+    if (v3_) {
+        // A newer UI edit must never be overwritten by an older import snapshot.
+        // Wait for reserved snapshot commits; their workers never access this tree.
+        if (commit_router_ && commit_router_->running()) (void)commit_router_->flush();
+        return map_v3_read_status(v3_->commit_metadata(root_, settings_, saved_searches_));
+    }
     if (legacy_read_only_) return VaultResult::InvalidArg;
     // Phase 50: if a commit router (CommitLane) is active and running, route through
     // it instead of committing synchronously. The router runs serialize on this thread

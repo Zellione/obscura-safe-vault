@@ -89,6 +89,7 @@ public:
                                            CancellationToken cancel = {}) const noexcept;
     [[nodiscard]] ReadStatus commit_metadata(const IndexNode& root, const VaultSettings& settings,
                                              std::span<const SavedSearch> searches) noexcept;
+    [[nodiscard]] CommitDiagnostic commit_diagnostic() const noexcept;
     [[nodiscard]] ReadStatus stage_object(const Id& node_id, ObjectRole role, uint8_t media_format,
                                           std::span<const uint8_t> plaintext,
                                           ObjectInfo* info = nullptr) noexcept;
@@ -120,6 +121,7 @@ public:
 
 private:
     friend class ::media::VideoSource;
+    void record_commit_diagnostic(const CommitDiagnostic& diagnostic) noexcept;
     [[nodiscard]] bool materialize() noexcept;
     void rebuild_object_index();
     [[nodiscard]] bool build_children(IndexNode& parent, const Id& parent_id, unsigned depth,
@@ -141,7 +143,10 @@ private:
     std::vector<SavedSearch> saved_searches_;
     bool unlocked_ = false;
     VerificationReport quick_open_report_;
+    CommitDiagnostic commit_diagnostic_;
+    mutable std::mutex diagnostic_mutex_;  // Never block UI diagnostics on database I/O.
     mutable std::mutex state_mutex_;
+    mutable std::mutex object_mutex_;
 };
 
 }  // namespace vault::v3

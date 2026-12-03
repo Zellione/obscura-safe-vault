@@ -14,9 +14,11 @@
 #include "vault/vault.h"
 
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <unistd.h>
 
 namespace {
@@ -558,4 +560,53 @@ TEST(v3_and_legacy_apply_the_same_user_visible_mutation_contract)
     CHECK_BYTES_EQ(legacy_plain.as_span(), directory_plain.as_span());
     CHECK(vault::vault_settings(legacy).tiles_show_tags ==
           vault::vault_settings(directory).tiles_show_tags);
+}
+
+TEST(v3_media_reads_remain_available_during_a_slow_writer)
+{
+    using namespace vault::v3;
+    TempRoot temp;
+    auto created = ReadSession::create(temp.path, PASSWORD, {}, crypto::KdfParams{1, 8, 1});
+    REQUIRE(created.session);
+    Id existing{};
+    existing[0] = 0x31;
+    constexpr std::array<uint8_t, 3> bytes{1, 2, 3};
+    REQUIRE(created.session->stage_object(existing, ObjectRole::OriginalImage,
+                                          static_cast<uint8_t>(vault::ImageFormat::Unknown),
+                                          bytes) == ReadStatus::Ok);
+    auto root = created.session->root();
+    auto node = vault::IndexNode::image("readable");
+    node.node_id = existing;
+    node.meta.orig_size = bytes.size();
+    root.children.push_back(std::move(node));
+    REQUIRE(created.session->commit_metadata(root, created.session->settings(), {}) ==
+            ReadStatus::Ok);
+    Id writing{};
+    writing[0] = 0x32;
+    std::promise<void> entered;
+    auto entered_future = entered.get_future();
+    std::promise<void> release;
+    auto release_future = release.get_future().share();
+    auto writer = std::async(std::launch::async, [&] {
+        return created.session->stage_object_stream(
+            writing, ObjectRole::OriginalImage, static_cast<uint8_t>(vault::ImageFormat::Unknown),
+            bytes.size(), [&](uint64_t offset, std::span<uint8_t> out) {
+                entered.set_value();
+                release_future.wait();
+                std::copy_n(bytes.data() + offset, out.size(), out.data());
+                return true;
+            });
+    });
+    CHECK(entered_future.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    auto reader = std::async(std::launch::async, [&] {
+        crypto::SecureBytes plain;
+        return created.session->read_id(existing, ObjectRole::OriginalImage, plain) ==
+                   ReadStatus::Ok &&
+               std::ranges::equal(plain.as_span(), bytes);
+    });
+    const bool independent = reader.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
+    release.set_value();  // Always release the writer, including on regression failure.
+    CHECK(independent);
+    CHECK(reader.get());
+    CHECK(writer.get() == ReadStatus::Ok);
 }

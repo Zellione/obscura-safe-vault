@@ -2,9 +2,10 @@
 
 #include <cassert>
 
-#include "vault.h"
 #include "index_io.h"
 #include "platform/error_log.h"
+#include "v3_read_session.h"
+#include "vault.h"
 
 namespace vault {
 
@@ -33,9 +34,10 @@ bool CommitLane::enqueue_snapshot()
         if (stopping_.load()) return false;
         if (v_->commit_index() != VaultResult::Ok) {
             failed_.store(true);
-            platform::log_error("Vault", "commit lane: directory metadata write failed");
+            platform::log_error("Vault", "commit lane: " + error_message());
             return false;
         }
+        failed_.store(false);
         return true;
     }
 
@@ -70,6 +72,34 @@ bool CommitLane::enqueue_snapshot()
     return true;
 }
 
+std::unique_ptr<DirectorySnapshot> CommitLane::prepare_directory_snapshot(bool retry)
+{
+    if (!v_ || !v_->v3_ || !running() || stopping_.load() || (failed() && (!retry || !can_retry())))
+        return {};
+    auto snapshot =
+        std::make_unique<DirectorySnapshot>(v_->root_, v_->settings_, v_->saved_searches_);
+    std::lock_guard lock(mu_);
+    if (in_flight_ || pending_) return {};
+    in_flight_ = true;
+    return snapshot;
+}
+
+bool CommitLane::commit_directory_snapshot(const DirectorySnapshot& snapshot)
+{
+    const bool saved = v_->v3_->commit_metadata(snapshot.root, snapshot.settings,
+                                                snapshot.searches) == v3::ReadStatus::Ok;
+    failed_.store(!saved);
+    cancel_directory_snapshot();
+    return saved;
+}
+
+void CommitLane::cancel_directory_snapshot() noexcept
+{
+    std::lock_guard lock(mu_);
+    in_flight_ = false;
+    cv_.notify_all();
+}
+
 bool CommitLane::flush()
 {
     std::unique_lock lk(mu_);
@@ -85,18 +115,41 @@ bool CommitLane::flush()
     }
 
     // Lane is running: wait for pending work to complete
-    cv_.wait(lk, [this] { return (!pending_ && !in_flight_) || failed(); });
+    cv_.wait(lk, [this] { return !pending_ && !in_flight_; });
     return !failed();
 }
 
 bool CommitLane::failed() const noexcept
 {
+    if (v_ && v_->v3_) return v_->v3_->commit_diagnostic().status != v3::DbStatus::Ok;
     return failed_.load();
+}
+
+bool CommitLane::can_retry() const noexcept
+{
+    return v_ && v_->v3_ && running() && !stopping_.load() &&
+           v_->v3_->commit_diagnostic().retry_safe;
+}
+
+bool CommitLane::retry_snapshot()
+{
+    if (!can_retry()) return false;
+    const bool saved = v_->commit_index() == VaultResult::Ok;
+    failed_.store(!saved);
+    return saved;
+}
+
+std::string CommitLane::error_message() const
+{
+    if (v_ && v_->v3_) return v3::commit_error_message(v_->v3_->commit_diagnostic());
+    return failed() ? "legacy index write failed; reopen required" : "";
 }
 
 void CommitLane::stop() noexcept
 {
     if (!running()) return;
+
+    (void)flush();  // External directory snapshot workers must finish before detachment.
 
     // Signal the worker to stop.
     {
@@ -114,6 +167,7 @@ void CommitLane::stop() noexcept
     // App can destroy the lane while keeping the vault open (for example while
     // choosing another vault). Never leave its router pointing at freed storage.
     // Clear only our binding: a replacement lane may already own the router.
+    failed_.store(failed());
     if (v_ && v_->commit_router_ == this) v_->commit_router_ = nullptr;
     v_ = nullptr;
 }

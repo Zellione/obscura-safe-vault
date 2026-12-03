@@ -5,7 +5,8 @@
 // pending blob is ever written (each blob is a complete snapshot, so skipping
 // stale ones is always safe). All disk work happens under the vault's write
 // mutex via index_io::commit_plain_blob for legacy files. Directory snapshots
-// use synchronous transactional commits on the tree-owning caller thread.
+// are copied on the main thread and committed transactionally by import workers;
+// direct caller-owned enqueue_snapshot() remains synchronous for directory vaults.
 
 #include <atomic>
 #include <condition_variable>
@@ -13,14 +14,22 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <thread>
 #include <vector>
 
 #include "crypto/secure_mem.h"
+#include "index.h"
 
 namespace vault {
 
 class Vault;
+
+struct DirectorySnapshot {
+    IndexNode root;
+    VaultSettings settings;
+    std::vector<SavedSearch> searches;
+};
 
 class CommitLane {
 public:
@@ -40,12 +49,23 @@ public:
     // blob to the lane, replacing any not-yet-written pending blob. Returns
     // false if serialization failed or the lane has failed (failed() true).
     [[nodiscard]] bool enqueue_snapshot();
+    // Main thread captures secure metadata and reserves the commit order before
+    // launching a worker. Cancel the reservation if worker launch fails.
+    [[nodiscard]] std::unique_ptr<DirectorySnapshot> prepare_directory_snapshot(bool retry);
+    [[nodiscard]] bool commit_directory_snapshot(const DirectorySnapshot& snapshot);
+    void cancel_directory_snapshot() noexcept;
 
     // Block until the pending blob (if any) is durably committed. Returns
     // false if the lane has failed. Safe to call with nothing pending.
     [[nodiscard]] bool flush();
 
-    // A disk write failed; the lane refuses further work (hard stop per spec).
+    // Tree-owning caller: explicitly retry a rolled-back directory save, preserving
+    // the live tree and staged objects. Legacy writes remain a hard stop.
+    [[nodiscard]] bool retry_snapshot();
+    [[nodiscard]] bool can_retry() const noexcept;
+    [[nodiscard]] std::string error_message() const;
+
+    // A save failed; includes synchronous directory edits outside the lane.
     [[nodiscard]] bool failed() const noexcept;
 
     // Drain, join, and detach from the vault without locking it. Idempotent.
